@@ -347,8 +347,16 @@ export async function getEmailTemplateByEventKey(
   eventKey: string
 ): Promise<EmailTemplateRecord | null> {
   await ensureAutomationSchemaAndSeed();
+  const alwaysEnabledTransactionalEvents = new Set([
+    'user.registered',
+    'deposit.submitted',
+    'withdrawal.requested',
+  ]);
   if (!isDatabaseConfigured) {
-    return memoryAutomationState.templates.find((t) => t.eventKey === eventKey) || null;
+    const template = memoryAutomationState.templates.find((t) => t.eventKey === eventKey);
+    return template
+      ? { ...template, enabled: alwaysEnabledTransactionalEvents.has(eventKey) || template.enabled }
+      : null;
   }
   const rows = await db
     .select()
@@ -361,18 +369,21 @@ export async function getEmailTemplateByEventKey(
     // database migration skipped the seed insert. The admin list already uses
     // these defaults when a row is absent, so event dispatch must do the same.
     const fallback = DEFAULT_EMAIL_TEMPLATES.find((tpl) => tpl.eventKey === eventKey);
-    return fallback ? { ...fallback, updatedAt: nowStamp() } : null;
+    return fallback
+      ? {
+          ...fallback,
+          enabled: alwaysEnabledTransactionalEvents.has(eventKey) || fallback.enabled,
+          updatedAt: nowStamp(),
+        }
+      : null;
   }
   return {
     id: r.id,
     eventKey: r.eventKey,
     name: r.name,
     category: r.category as EmailTemplateCategory,
-    // Pending treasury notifications are mandatory transactional receipts.
-    // Keep these enabled even if an old admin setting accidentally disabled them.
-    enabled: eventKey === 'deposit.submitted' || eventKey === 'withdrawal.requested'
-      ? true
-      : Boolean(r.enabled),
+    // Welcome and pending treasury confirmations are mandatory transactional notices.
+    enabled: alwaysEnabledTransactionalEvents.has(eventKey) || Boolean(r.enabled),
     subject: r.subject,
     preheader: r.preheader,
     htmlBody: r.htmlBody,

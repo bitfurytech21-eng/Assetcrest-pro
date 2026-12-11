@@ -117,6 +117,21 @@ function parseSenderEnvValue(raw: string): { name?: string; email?: string } {
   return { email: trimmed };
 }
 
+export function isResendInboundReceiverUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.pathname.replace(/\/+$/, '').toLowerCase() === '/api/webhooks/resend';
+  } catch {
+    return trimmed
+      .toLowerCase()
+      .replace(/[?#].*$/, '')
+      .replace(/\/+$/, '')
+      .endsWith('/api/webhooks/resend');
+  }
+}
+
 function readRenderMailEnv() {
   const rawFrom = (
     process.env.RESEND_FROM_EMAIL ||
@@ -143,7 +158,8 @@ function readRenderMailEnv() {
   const smtpSecure = smtpSecureRaw.toLowerCase() === 'true';
   const smtpUser = (process.env.SMTP_USER || '').trim();
   const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const emailWebhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
+  const rawEmailWebhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
+  const emailWebhookUrl = isResendInboundReceiverUrl(rawEmailWebhookUrl) ? '' : rawEmailWebhookUrl;
   const emailWebhookSecret = (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
   const resendApiKey = (process.env.RESEND_API_KEY || process.env.RESEND_KEY || '').trim();
   const adminAlertEmail = (
@@ -217,7 +233,7 @@ function ensureMemoryAutomationSeeded() {
   memoryAutomationState.mailSettings = envDefaultSettings();
 
   const envPortalWebhookUrl = process.env.PORTAL_WEBHOOK_URL?.trim();
-  if (envPortalWebhookUrl) {
+  if (envPortalWebhookUrl && !isResendInboundReceiverUrl(envPortalWebhookUrl)) {
     memoryAutomationState.webhooks.push({
       id: 'whk-env-default',
       name: 'Primary Portal Webhook (ENV)',
@@ -399,8 +415,22 @@ export async function ensureAutomationSchemaAndSeed(): Promise<void> {
         .onConflictDoNothing();
     }
 
+    // Clean up any misconfigured self-looping /api/webhooks/resend entries in DB.
+    await pool.query(`
+      UPDATE email_delivery_settings
+      SET email_webhook_url = '',
+          mode = CASE WHEN mode = 'webhook' THEN 'auto' ELSE mode END,
+          updated_at = NOW()
+      WHERE LOWER(email_webhook_url) LIKE '%/api/webhooks/resend%';
+
+      UPDATE webhook_endpoints
+      SET is_active = FALSE,
+          updated_at = NOW()
+      WHERE LOWER(url) LIKE '%/api/webhooks/resend%' AND is_active = TRUE;
+    `);
+
     const envPortalWebhookUrl = process.env.PORTAL_WEBHOOK_URL?.trim();
-    if (envPortalWebhookUrl) {
+    if (envPortalWebhookUrl && !isResendInboundReceiverUrl(envPortalWebhookUrl)) {
       const envPortalWebhookSecret = process.env.PORTAL_WEBHOOK_SECRET?.trim() || '';
       await db
         .insert(webhookEndpoints)
@@ -604,10 +634,18 @@ function mergeSettingsWithRenderEnv(
   const dbFrom = (saved.fromEmail || '').trim();
   const dbReply = (saved.replyTo || '').trim();
   const effectiveFromEmail = env.fromEmail || dbFrom || defaults.fromEmail;
+  const savedWebhookUrl = (saved.emailWebhookUrl || '').trim();
+  const rawWebhookUrl = env.emailWebhookUrl || (isResendInboundReceiverUrl(savedWebhookUrl) ? '' : savedWebhookUrl);
+  const rawMode: MailDeliveryMode =
+    saved.mode === 'smtp' || saved.mode === 'webhook' ? saved.mode : 'auto';
+  const effectiveMode: MailDeliveryMode =
+    rawMode === 'webhook' && (!rawWebhookUrl || (Boolean(env.resendApiKey) && !env.emailWebhookUrl))
+      ? 'auto'
+      : rawMode;
 
   return {
     id: 'default',
-    mode: (saved.mode === 'smtp' || saved.mode === 'webhook' ? saved.mode : 'auto') as MailDeliveryMode,
+    mode: effectiveMode,
     fromName: env.fromName || (saved.fromName || '').trim() || defaults.fromName,
     fromEmail: effectiveFromEmail,
     replyTo:
@@ -620,7 +658,7 @@ function mergeSettingsWithRenderEnv(
     smtpSecure: env.hasSmtpSecure ? env.smtpSecure : Boolean(saved.smtpSecure),
     smtpUser: env.smtpUser || (saved.smtpUser || '').trim(),
     smtpPass: env.smtpPass || (saved.smtpPass || '').trim(),
-    emailWebhookUrl: env.emailWebhookUrl || (saved.emailWebhookUrl || '').trim(),
+    emailWebhookUrl: rawWebhookUrl,
     emailWebhookSecret: env.emailWebhookSecret || (saved.emailWebhookSecret || '').trim(),
     resendApiKey: env.resendApiKey || (saved.resendApiKey || '').trim(),
     adminAlertEmail:
@@ -890,6 +928,11 @@ export async function saveWebhookEndpointRecord(input: {
   const parsed = new URL(cleanUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Webhook URL must use http:// or https://.');
+  }
+  if (isResendInboundReceiverUrl(cleanUrl)) {
+    throw new Error(
+      '/api/webhooks/resend is an inbound receiver for Resend.com delivery events, not an outbound webhook destination.'
+    );
   }
 
   const existingList = await listRawWebhookEndpoints();

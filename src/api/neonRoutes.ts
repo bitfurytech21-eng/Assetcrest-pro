@@ -1739,7 +1739,7 @@ export function createNeonApiRouter(): Router {
   );
 
   router.delete(
-    '/neon/admin/webhooks/:id',
+    ['/neon/admin/automation/webhooks/:id', '/neon/admin/webhooks/:id'],
     requireAuth,
     requireAdmin,
     async (req: AuthRequest, res) => {

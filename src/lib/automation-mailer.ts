@@ -5,6 +5,7 @@ import {
   getEmailTemplateByEventKey,
   getEmailTemplateById,
   getRawEmailDeliverySettings,
+  isResendInboundReceiverUrl,
   listRawWebhookEndpoints,
   recordWebhookTriggerStatus,
   type AutomationDeliveryLogRecord,
@@ -68,6 +69,13 @@ export function isSafeWebhookTarget(rawUrl: string): { ok: boolean; reason?: str
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, reason: 'Only http:// and https:// URLs are allowed.' };
+    }
+    if (isResendInboundReceiverUrl(rawUrl)) {
+      return {
+        ok: false,
+        reason:
+          '/api/webhooks/resend is an inbound receiver for Resend.com delivery events (configure it in Resend Dashboard -> Webhooks), not an outbound webhook or email relay target.',
+      };
     }
     const host = parsed.hostname.toLowerCase();
     // Always block cloud metadata & link-local addresses
@@ -143,7 +151,9 @@ export function verifyResendWebhookSignature(
     const expected = crypto.createHmac('sha256', key).update(signedContent).digest('base64');
     const expectedBuffer = Buffer.from(expected);
     return signatureHeader.split(' ').some((part) => {
-      const [version, value] = part.split(',', 2);
+      const commaIdx = part.indexOf(',');
+      const version = commaIdx >= 0 ? part.slice(0, commaIdx) : '';
+      const value = commaIdx >= 0 ? part.slice(commaIdx + 1) : '';
       if (version !== 'v1' || !value) return false;
       const suppliedBuffer = Buffer.from(value);
       return suppliedBuffer.length === expectedBuffer.length &&
@@ -368,7 +378,9 @@ export async function dispatchEmailWithSettings(params: {
 }): Promise<AutomationDeliveryLogRecord> {
   const settings = await getRawEmailDeliverySettings();
   const canSmtp = Boolean(settings.smtpHost && settings.smtpUser && settings.smtpPass);
-  const canWebhook = Boolean(settings.emailWebhookUrl);
+  const canWebhook = Boolean(
+    settings.emailWebhookUrl && !isResendInboundReceiverUrl(settings.emailWebhookUrl)
+  );
 
   const emailRelayBody = {
     event: 'email.send',
@@ -386,6 +398,7 @@ export async function dispatchEmailWithSettings(params: {
   let status: AutomationDeliveryLogRecord['status'] = 'Queued';
   let httpStatus: number | undefined;
   let errorMessage: string | undefined;
+  let primaryProviderError: string | undefined;
 
   let smtpFailed = false;
   const resendConfigured = Boolean(resolveResendApiKey(settings));
@@ -405,7 +418,8 @@ export async function dispatchEmailWithSettings(params: {
       delivered = true;
     } else {
       status = 'Failed';
-      errorMessage = res.error || 'Resend delivery failed';
+      primaryProviderError = res.error || 'Resend delivery failed';
+      errorMessage = primaryProviderError;
       // A definitive HTTP rejection can safely fall through to an explicitly configured relay.
       smtpFailed = true;
     }
@@ -422,12 +436,17 @@ export async function dispatchEmailWithSettings(params: {
         httpStatus = undefined;
       } else {
         status = 'Failed';
-        errorMessage = res.error;
+        errorMessage = primaryProviderError
+          ? `${primaryProviderError} | SMTP: ${res.error}`
+          : res.error;
         smtpFailed = true;
       }
     } catch (err: any) {
       status = 'Failed';
-      errorMessage = err?.message || 'SMTP send error';
+      const smtpErr = err?.message || 'SMTP send error';
+      errorMessage = primaryProviderError
+        ? `${primaryProviderError} | SMTP: ${smtpErr}`
+        : smtpErr;
       smtpFailed = true;
     }
   }
@@ -455,7 +474,9 @@ export async function dispatchEmailWithSettings(params: {
       errorMessage = undefined;
     } else {
       status = 'Failed';
-      errorMessage = res.error || errorMessage;
+      errorMessage = primaryProviderError && res.error
+        ? `${primaryProviderError} | Relay: ${res.error}`
+        : res.error || errorMessage;
     }
   }
 
@@ -466,6 +487,7 @@ export async function dispatchEmailWithSettings(params: {
       (w) =>
         w.isActive &&
         w.deliveryMode === 'email_relay' &&
+        !isResendInboundReceiverUrl(w.url) &&
         (w.subscribedEvents.includes('*') || w.subscribedEvents.includes(params.eventKey))
     );
     if (relayHook) {
@@ -485,7 +507,9 @@ export async function dispatchEmailWithSettings(params: {
         errorMessage = undefined;
       } else {
         status = 'Failed';
-        errorMessage = res.error || errorMessage;
+        errorMessage = primaryProviderError && res.error
+          ? `${primaryProviderError} | Relay: ${res.error}`
+          : res.error || errorMessage;
       }
     }
   }
@@ -630,6 +654,7 @@ export async function dispatchPortalAutomation(params: {
     const matchingHooks = webhooks.filter(
       (w) =>
         w.isActive &&
+        !isResendInboundReceiverUrl(w.url) &&
         (w.subscribedEvents.includes('*') || w.subscribedEvents.includes(params.eventKey))
     );
 

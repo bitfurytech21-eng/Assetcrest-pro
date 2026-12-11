@@ -570,7 +570,9 @@ export function AdminAutomationPanel({
             Mail Transport
           </p>
           <p className="text-lg font-bold uppercase font-mono mt-1">
-            {snapshot?.mailSettings.hasSmtpPass
+            {snapshot?.mailSettings.hasResendApiKey
+              ? 'Resend Ready'
+              : snapshot?.mailSettings.hasSmtpPass
               ? 'SMTP Ready'
               : snapshot?.mailSettings.emailWebhookUrl
               ? 'Relay Ready'
@@ -880,7 +882,7 @@ export function AdminAutomationPanel({
                 Inbound Signed Webhook Receiver
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                POST JSON events signed with <code className="font-mono">X-AssetCrest-Signature</code> (<code className="font-mono">sha256=...</code>) and <code className="font-mono">X-AssetCrest-Timestamp</code>. Also usable as a verified self-test destination.
+                POST JSON events signed with <code className="font-mono">X-AssetCrest-Signature</code> (<code className="font-mono">sha256=...</code>) and <code className="font-mono">X-AssetCrest-Timestamp</code>. Do not register <code className="font-mono">/api/webhooks/resend</code> here — that URL goes only in Resend.com Dashboard → Webhooks.
               </p>
               <p className="text-xs font-mono text-[#23446c] dark:text-sky-400 break-all">
                 {inboundWebhookFullUrl}
@@ -1328,8 +1330,11 @@ export function AdminAutomationPanel({
 
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
             <h3 className="font-bold text-slate-800 dark:text-slate-100">
-              Email Relay Webhook (Optional HTTPS Forwarder)
+              Email Relay Webhook (Optional External HTTPS Forwarder)
             </h3>
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+              Leave blank when using Resend or SMTP directly. Never enter <span className="font-mono">/api/webhooks/resend</span> here.
+            </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold mb-1">Email Relay Webhook URL</label>

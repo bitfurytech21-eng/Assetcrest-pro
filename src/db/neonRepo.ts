@@ -3,6 +3,7 @@ import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { createPool, db, isDatabaseConfigured } from './index.ts';
 import {
   cryptoWallets,
+  emailVerifications,
   investments,
   locationLogs,
   passwordResets,
@@ -43,6 +44,7 @@ export interface PublicUserAccount {
   cryptoBalances: DbCryptoBalances;
   kycStatus: KycStatus;
   kycSubmission?: DbKycSubmission;
+  emailVerified?: boolean;
   createdAt: string;
   accountStatus?: 'Active' | 'Blocked';
   lastLoginAt?: string;
@@ -207,6 +209,17 @@ interface MemoryResetRow {
   used: boolean;
 }
 
+interface MemoryVerificationRow {
+  id: string;
+  userId: string;
+  email: string;
+  codeHash: string;
+  attempts: number;
+  expiresAt: number;
+  used: boolean;
+  createdAtMs: number;
+}
+
 const memoryState: {
   initialized: boolean;
   users: MemoryUserRow[];
@@ -217,6 +230,7 @@ const memoryState: {
   cryptoWallets: RepoCryptoWallet[];
   transferRequests: RepoTransferRequest[];
   passwordResets: MemoryResetRow[];
+  emailVerifications: MemoryVerificationRow[];
   platformSettings: RepoPlatformSettings;
 } = {
   initialized: false,
@@ -228,6 +242,7 @@ const memoryState: {
   cryptoWallets: [],
   transferRequests: [],
   passwordResets: [],
+  emailVerifications: [],
   platformSettings: { ...DEFAULT_PLATFORM_SETTINGS },
 };
 
@@ -274,11 +289,13 @@ export async function ensureNeonSchemaAndSeed(): Promise<void> {
         crypto_balances JSONB NOT NULL,
         kyc_status TEXT NOT NULL DEFAULT 'Unverified',
         kyc_submission JSONB,
+        email_verified BOOLEAN NOT NULL DEFAULT TRUE,
         account_status TEXT NOT NULL DEFAULT 'Active',
         last_login_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -381,6 +398,16 @@ export async function ensureNeonSchemaAndSeed(): Promise<void> {
         used BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS email_verifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at TIMESTAMP NOT NULL,
+        used BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
       CREATE TABLE IF NOT EXISTS platform_settings (
         id TEXT PRIMARY KEY,
         platform_name TEXT NOT NULL DEFAULT 'AssetCrest',
@@ -479,6 +506,7 @@ export async function ensureNeonSchemaAndSeed(): Promise<void> {
           totalDeposit: 0,
           cryptoBalances: EMPTY_BALANCES,
           kycStatus: 'Approved',
+          emailVerified: true,
           accountStatus: 'Active',
           createdAt: formatStamp().slice(0, 10),
         }).onConflictDoNothing();
@@ -547,6 +575,7 @@ function mapDbUser(row: typeof users.$inferSelect): PublicUserAccount {
     },
     kycStatus: (row.kycStatus as KycStatus) || 'Unverified',
     kycSubmission: row.kycSubmission ?? undefined,
+    emailVerified: row.emailVerified !== false,
     createdAt: row.createdAt,
     accountStatus: row.accountStatus === 'Blocked' ? 'Blocked' : 'Active',
     lastLoginAt: row.lastLoginAt ?? undefined,
@@ -686,6 +715,7 @@ export async function claimAdminPassword(
         totalDeposit: 0,
         cryptoBalances: EMPTY_BALANCES,
         kycStatus: 'Approved',
+        emailVerified: true,
         accountStatus: 'Active',
         lastLoginAt: formatStamp(),
         createdAt: formatStamp().slice(0, 10),
@@ -778,6 +808,7 @@ export async function registerUserInNeon(params: {
       totalDeposit: 0,
       cryptoBalances: { ...EMPTY_BALANCES },
       kycStatus: 'Unverified',
+      emailVerified: false,
       accountStatus: 'Active',
       createdAt,
       lastLoginAt,
@@ -828,6 +859,7 @@ export async function registerUserInNeon(params: {
       totalDeposit: 0,
       cryptoBalances: { ...EMPTY_BALANCES },
       kycStatus: 'Unverified',
+      emailVerified: false,
       accountStatus: 'Active',
       lastLoginAt,
       createdAt,
@@ -1016,6 +1048,203 @@ export async function completePasswordResetInNeon(params: {
 
   if (updatedUsers.length === 0) throw new Error('Account could not be found.');
   return mapDbUser(updatedUsers[0]);
+}
+
+export async function createEmailVerificationCodeInNeon(params: {
+  userId?: string;
+  email?: string;
+}): Promise<{ user: PublicUserAccount; code: string; alreadyVerified: boolean }> {
+  await ensureNeonSchemaAndSeed();
+  const cleanEmail = params.email?.trim().toLowerCase() || '';
+  const targetUserId = params.userId?.trim() || '';
+
+  if (!targetUserId && !cleanEmail) {
+    throw new Error('Account email is required to send a verification code.');
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const codeHash = hashToken(code);
+  const id = nextNeonId('EVF');
+
+  if (!isDatabaseConfigured) {
+    const user = memoryState.users.find(
+      (u) =>
+        (targetUserId && u.id === targetUserId) ||
+        (cleanEmail && u.email.toLowerCase() === cleanEmail)
+    );
+    if (!user) throw new Error('Account could not be found.');
+    if (user.emailVerified === true) {
+      return { user: stripMemoryUser(user), code: '', alreadyVerified: true };
+    }
+    const latest = [...memoryState.emailVerifications]
+      .reverse()
+      .find((r) => r.userId === user.id && !r.used);
+    if (latest && Date.now() - latest.createdAtMs < 25_000) {
+      throw new Error('Please wait a few seconds before requesting another verification code.');
+    }
+    for (const r of memoryState.emailVerifications) {
+      if (r.userId === user.id && !r.used) r.used = true;
+    }
+    memoryState.emailVerifications.push({
+      id,
+      userId: user.id,
+      email: user.email.toLowerCase(),
+      codeHash,
+      attempts: 0,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+      used: false,
+      createdAtMs: Date.now(),
+    });
+    return { user: stripMemoryUser(user), code, alreadyVerified: false };
+  }
+
+  const userRows = await db
+    .select()
+    .from(users)
+    .where(targetUserId ? eq(users.id, targetUserId) : eq(users.email, cleanEmail))
+    .limit(1);
+  const row = userRows[0];
+  if (!row) throw new Error('Account could not be found.');
+  if (row.emailVerified) {
+    return { user: mapDbUser(row), code: '', alreadyVerified: true };
+  }
+
+  const recentRows = await db
+    .select({ createdAt: emailVerifications.createdAt })
+    .from(emailVerifications)
+    .where(and(eq(emailVerifications.userId, row.id), eq(emailVerifications.used, false)))
+    .orderBy(desc(emailVerifications.createdAt))
+    .limit(1);
+  if (recentRows[0] && Date.now() - recentRows[0].createdAt.getTime() < 25_000) {
+    throw new Error('Please wait a few seconds before requesting another verification code.');
+  }
+
+  await db
+    .update(emailVerifications)
+    .set({ used: true })
+    .where(and(eq(emailVerifications.userId, row.id), eq(emailVerifications.used, false)));
+
+  await db.insert(emailVerifications).values({
+    id,
+    userId: row.id,
+    email: row.email.toLowerCase(),
+    codeHash,
+    attempts: 0,
+    expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+    used: false,
+  });
+
+  return { user: mapDbUser(row), code, alreadyVerified: false };
+}
+
+export async function verifyEmailCodeInNeon(params: {
+  userId?: string;
+  email?: string;
+  code: string;
+}): Promise<PublicUserAccount> {
+  await ensureNeonSchemaAndSeed();
+  const cleanCode = params.code.trim();
+  if (!/^\d{6}$/.test(cleanCode)) {
+    throw new Error('Enter the 6-digit verification code sent to your email.');
+  }
+  const cleanEmail = params.email?.trim().toLowerCase() || '';
+  const targetUserId = params.userId?.trim() || '';
+  if (!targetUserId && !cleanEmail) {
+    throw new Error('Account email is required to verify.');
+  }
+
+  const codeHash = hashToken(cleanCode);
+
+  if (!isDatabaseConfigured) {
+    const user = memoryState.users.find(
+      (u) =>
+        (targetUserId && u.id === targetUserId) ||
+        (cleanEmail && u.email.toLowerCase() === cleanEmail)
+    );
+    if (!user) throw new Error('Account could not be found.');
+    if (user.emailVerified === true) return stripMemoryUser(user);
+
+    const record = [...memoryState.emailVerifications]
+      .reverse()
+      .find((r) => r.userId === user.id && !r.used && r.expiresAt > Date.now());
+    if (!record) {
+      throw new Error('Verification code has expired or was not found. Request a new code.');
+    }
+    if (record.attempts >= 5) {
+      record.used = true;
+      throw new Error('Too many invalid attempts. Please request a new verification code.');
+    }
+    if (record.codeHash !== codeHash) {
+      record.attempts += 1;
+      throw new Error('Invalid verification code. Please check your inbox and try again.');
+    }
+    record.used = true;
+    user.emailVerified = true;
+    return stripMemoryUser(user);
+  }
+
+  const userRows = await db
+    .select()
+    .from(users)
+    .where(targetUserId ? eq(users.id, targetUserId) : eq(users.email, cleanEmail))
+    .limit(1);
+  const row = userRows[0];
+  if (!row) throw new Error('Account could not be found.');
+  if (row.emailVerified) return mapDbUser(row);
+
+  const verRows = await db
+    .select()
+    .from(emailVerifications)
+    .where(and(eq(emailVerifications.userId, row.id), eq(emailVerifications.used, false)))
+    .orderBy(desc(emailVerifications.createdAt))
+    .limit(1);
+
+  const ver = verRows[0];
+  if (!ver || ver.expiresAt.getTime() <= Date.now()) {
+    throw new Error('Verification code has expired or was not found. Request a new code.');
+  }
+  if (ver.attempts >= 5) {
+    await db.update(emailVerifications).set({ used: true }).where(eq(emailVerifications.id, ver.id));
+    throw new Error('Too many invalid attempts. Please request a new verification code.');
+  }
+
+  const expectedBuf = Buffer.from(ver.codeHash, 'utf8');
+  const suppliedBuf = Buffer.from(codeHash, 'utf8');
+  const matches =
+    expectedBuf.length === suppliedBuf.length && crypto.timingSafeEqual(expectedBuf, suppliedBuf);
+
+  if (!matches) {
+    await db
+      .update(emailVerifications)
+      .set({ attempts: ver.attempts + 1 })
+      .where(eq(emailVerifications.id, ver.id));
+    throw new Error('Invalid verification code. Please check your inbox and try again.');
+  }
+
+  await db.update(emailVerifications).set({ used: true }).where(eq(emailVerifications.id, ver.id));
+
+  const updated = await db
+    .update(users)
+    .set({ emailVerified: true, updatedAt: new Date() })
+    .where(eq(users.id, row.id))
+    .returning();
+
+  return mapDbUser(updated[0] || row);
+}
+
+export async function getAdminAlertTargetEmailInNeon(): Promise<string> {
+  await ensureNeonSchemaAndSeed();
+  if (BOOTSTRAPPED_ADMIN_EMAIL) return BOOTSTRAPPED_ADMIN_EMAIL;
+  if (!isDatabaseConfigured) {
+    const admin = memoryState.users.find((u) => u.role === 'admin');
+    return admin?.email || '';
+  }
+  const rows = await db
+    .select({ email: users.email })
+    .from(users)
+    .where(eq(users.role, 'admin'))
+    .limit(1);
+  return rows[0]?.email || '';
 }
 
 export async function getPlatformSettingsInNeon(): Promise<RepoPlatformSettings> {

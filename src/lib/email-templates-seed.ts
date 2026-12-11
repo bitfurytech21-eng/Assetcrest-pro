@@ -31,6 +31,12 @@ export const PORTAL_AUTOMATION_EVENTS: Array<{
     description: 'Triggered automatically when a new investor signs up via /register or SignUp modal.',
   },
   {
+    eventKey: 'auth.email_verification',
+    label: 'Email Verification 6-Digit OTP',
+    category: 'Authentication',
+    description: 'Triggered when a new client registers to verify their email address with a 6-digit code.',
+  },
+  {
     eventKey: 'auth.login',
     label: 'Successful Login Security Alert',
     category: 'Authentication',
@@ -277,6 +283,29 @@ export const DEFAULT_EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     textBody:
       'Hurray {{name}},\\n\\nWe are really excited to welcome you to AssetCrest community.\\n\\nThis is just the beginning of greater things to come.\\n\\nHere is how you can get the most out of our system. Make a deposit, explore an investment plan, and review the plan details and terms so you can make informed decisions about putting your money to work.\\n\\nVisit your dashboard: {{dashboardUrl}}\\n\\nThanks,\\nAssetCrest\\n\\n© 2026 AssetCrest. All rights reserved.',
     variables: ['name', 'username', 'email', 'country', 'referralCode', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-auth-email-verification',
+    eventKey: 'auth.email_verification',
+    name: 'Client Email Verification OTP',
+    category: 'Authentication',
+    enabled: true,
+    subject: 'Verify Your AssetCrest Email Address — Code: {{code}}',
+    preheader: 'Enter your 6-digit verification code within 30 minutes to activate your account.',
+    htmlBody: wrapSection(
+      'Verify Your Email Address',
+      'Email Verification',
+      `<p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, welcome to <strong>AssetCrest</strong>. Please confirm that <strong>{{email}}</strong> belongs to you by entering the 6-digit verification code below:</p>
+      <div style="margin:18px 0;padding:18px;background:#f8fafc;border:1px dashed #23446c;border-radius:8px;text-align:center;">
+        <span style="font-family:monospace;font-size:30px;font-weight:700;letter-spacing:8px;color:#23446c;">{{code}}</span>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#64748b;">This code expires in <strong>30 minutes</strong>. If you did not create an AssetCrest account, you can safely ignore this message.</p>`,
+      'Return to Verification',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'AssetCrest Email Verification\n\nHello {{name}},\nYour 6-digit email verification code for {{email}} is: {{code}}\nExpires in 30 minutes.\nPortal: {{dashboardUrl}}',
+    variables: ['name', 'email', 'code', 'dashboardUrl'],
   },
   {
     id: 'tpl-auth-login',

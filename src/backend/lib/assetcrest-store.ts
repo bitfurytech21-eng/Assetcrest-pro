@@ -68,6 +68,7 @@ export interface UserAccount {
   cryptoBalances: Record<Exclude<CryptoAssetSymbol, 'USD'>, number>;
   kycStatus: KycStatus;
   kycSubmission?: KycSubmission;
+  emailVerified?: boolean;
   createdAt: string;
   accountStatus?: 'Active' | 'Blocked';
   lastLoginAt?: string;

@@ -51,6 +51,8 @@ export interface EmailDeliverySettingsRecord {
   smtpPass: string;
   emailWebhookUrl: string;
   emailWebhookSecret: string;
+  resendApiKey: string;
+  adminAlertEmail: string;
   notifyAdminOnEvents: boolean;
 }
 
@@ -65,6 +67,8 @@ export interface PublicEmailDeliverySettings {
   smtpUser: string;
   hasSmtpPass: boolean;
   hasResendApiKey: boolean;
+  resendKeySource: 'env' | 'settings' | 'smtp_resend' | 'none';
+  adminAlertEmail: string;
   emailWebhookUrl: string;
   hasEmailWebhookSecret: boolean;
   notifyAdminOnEvents: boolean;
@@ -106,6 +110,8 @@ function envDefaultSettings(): EmailDeliverySettingsRecord {
     smtpPass: (process.env.SMTP_PASS || '').trim(),
     emailWebhookUrl: (process.env.EMAIL_WEBHOOK_URL || '').trim(),
     emailWebhookSecret: (process.env.EMAIL_WEBHOOK_SECRET || '').trim(),
+    resendApiKey: (process.env.RESEND_API_KEY || '').trim(),
+    adminAlertEmail: (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
     notifyAdminOnEvents: true,
   };
 }
@@ -202,9 +208,13 @@ export async function ensureAutomationSchemaAndSeed(): Promise<void> {
         smtp_pass TEXT NOT NULL DEFAULT '',
         email_webhook_url TEXT NOT NULL DEFAULT '',
         email_webhook_secret TEXT NOT NULL DEFAULT '',
+        resend_api_key TEXT NOT NULL DEFAULT '',
+        admin_alert_email TEXT NOT NULL DEFAULT '',
         notify_admin_on_events BOOLEAN NOT NULL DEFAULT TRUE,
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE email_delivery_settings ADD COLUMN IF NOT EXISTS resend_api_key TEXT NOT NULL DEFAULT '';
+      ALTER TABLE email_delivery_settings ADD COLUMN IF NOT EXISTS admin_alert_email TEXT NOT NULL DEFAULT '';
       CREATE TABLE IF NOT EXISTS automation_delivery_logs (
         id TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -307,6 +317,8 @@ export async function ensureAutomationSchemaAndSeed(): Promise<void> {
           smtpPass: defaults.smtpPass,
           emailWebhookUrl: defaults.emailWebhookUrl,
           emailWebhookSecret: defaults.emailWebhookSecret,
+          resendApiKey: '',
+          adminAlertEmail: defaults.adminAlertEmail,
           notifyAdminOnEvents: defaults.notifyAdminOnEvents,
         })
         .onConflictDoNothing();
@@ -393,9 +405,12 @@ export async function getEmailTemplateByEventKey(
     category: r.category as EmailTemplateCategory,
     // Pending treasury notifications are mandatory transactional receipts.
     // Keep these enabled even if an old admin setting accidentally disabled them.
-    enabled: eventKey === 'deposit.submitted' || eventKey === 'withdrawal.requested'
-      ? true
-      : Boolean(r.enabled),
+    enabled:
+      eventKey === 'deposit.submitted' ||
+      eventKey === 'withdrawal.requested' ||
+      eventKey === 'auth.email_verification'
+        ? true
+        : Boolean(r.enabled),
     subject: r.subject,
     preheader: r.preheader,
     htmlBody: r.htmlBody,
@@ -500,9 +515,25 @@ export async function updateEmailTemplateRecord(
 
 export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettingsRecord> {
   await ensureAutomationSchemaAndSeed();
+  const env = envDefaultSettings();
+  const envFromOverride = (process.env.RESEND_FROM_EMAIL || process.env.SMTP_FROM || '').trim();
+  const envReplyOverride = (process.env.RESEND_REPLY_TO || '').trim();
+
   if (!isDatabaseConfigured) {
-    const env = envDefaultSettings();
-    return { ...memoryAutomationState.mailSettings, fromEmail: env.fromEmail, replyTo: env.replyTo };
+    const saved = memoryAutomationState.mailSettings;
+    return {
+      ...saved,
+      fromEmail:
+        saved.fromEmail && saved.fromEmail !== 'info@assetcrestonline.com'
+          ? saved.fromEmail
+          : envFromOverride || saved.fromEmail || env.fromEmail,
+      replyTo:
+        saved.replyTo && saved.replyTo !== 'info@assetcrestonline.com'
+          ? saved.replyTo
+          : envReplyOverride || saved.replyTo || env.replyTo,
+      resendApiKey: env.resendApiKey || saved.resendApiKey || '',
+      adminAlertEmail: saved.adminAlertEmail || env.adminAlertEmail || '',
+    };
   }
   const rows = await db
     .select()
@@ -510,14 +541,21 @@ export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettin
     .where(eq(emailDeliverySettings.id, 'default'))
     .limit(1);
   const r = rows[0];
-  if (!r) return envDefaultSettings();
-  const env = envDefaultSettings();
+  if (!r) return env;
+  const dbFrom = (r.fromEmail || '').trim();
+  const dbReply = (r.replyTo || '').trim();
   return {
     id: r.id,
     mode: (r.mode === 'smtp' || r.mode === 'webhook' ? r.mode : 'auto') as MailDeliveryMode,
     fromName: r.fromName || env.fromName,
-    fromEmail: env.fromEmail,
-    replyTo: env.replyTo,
+    fromEmail:
+      dbFrom && dbFrom !== 'info@assetcrestonline.com'
+        ? dbFrom
+        : envFromOverride || dbFrom || env.fromEmail,
+    replyTo:
+      dbReply && dbReply !== 'info@assetcrestonline.com'
+        ? dbReply
+        : envReplyOverride || dbReply || env.replyTo,
     smtpHost: r.smtpHost || env.smtpHost,
     smtpPort: Number(r.smtpPort || env.smtpPort || 587),
     smtpSecure: Boolean(r.smtpSecure),
@@ -525,12 +563,27 @@ export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettin
     smtpPass: r.smtpPass || env.smtpPass,
     emailWebhookUrl: r.emailWebhookUrl || env.emailWebhookUrl,
     emailWebhookSecret: r.emailWebhookSecret || env.emailWebhookSecret,
+    resendApiKey: env.resendApiKey || (r.resendApiKey || '').trim(),
+    adminAlertEmail: (r.adminAlertEmail || '').trim().toLowerCase() || env.adminAlertEmail,
     notifyAdminOnEvents: Boolean(r.notifyAdminOnEvents),
   };
 }
 
 export async function getPublicEmailDeliverySettings(): Promise<PublicEmailDeliverySettings> {
   const s = await getRawEmailDeliverySettings();
+  const envKey = Boolean(process.env.RESEND_API_KEY?.trim());
+  const settingsKey = Boolean(s.resendApiKey?.trim());
+  const smtpResendKey = Boolean(
+    s.smtpHost.toLowerCase().includes('resend') && s.smtpPass.trim().startsWith('re_')
+  );
+  const resendKeySource: PublicEmailDeliverySettings['resendKeySource'] = envKey
+    ? 'env'
+    : settingsKey
+    ? 'settings'
+    : smtpResendKey
+    ? 'smtp_resend'
+    : 'none';
+
   return {
     mode: s.mode,
     fromName: s.fromName,
@@ -541,7 +594,9 @@ export async function getPublicEmailDeliverySettings(): Promise<PublicEmailDeliv
     smtpSecure: s.smtpSecure,
     smtpUser: s.smtpUser,
     hasSmtpPass: Boolean(s.smtpPass),
-    hasResendApiKey: Boolean(process.env.RESEND_API_KEY?.trim()),
+    hasResendApiKey: resendKeySource !== 'none',
+    resendKeySource,
+    adminAlertEmail: s.adminAlertEmail,
     emailWebhookUrl: s.emailWebhookUrl,
     hasEmailWebhookSecret: Boolean(s.emailWebhookSecret),
     notifyAdminOnEvents: s.notifyAdminOnEvents,
@@ -560,6 +615,8 @@ export async function updateEmailDeliverySettings(patch: {
   smtpPass?: string;
   emailWebhookUrl?: string;
   emailWebhookSecret?: string;
+  resendApiKey?: string;
+  adminAlertEmail?: string;
   notifyAdminOnEvents?: boolean;
 }): Promise<PublicEmailDeliverySettings> {
   const current = await getRawEmailDeliverySettings();
@@ -570,8 +627,12 @@ export async function updateEmailDeliverySettings(patch: {
         ? patch.mode
         : current.mode,
     fromName: patch.fromName?.trim().slice(0, 120) || current.fromName,
-    fromEmail: patch.fromEmail?.trim().slice(0, 160) || current.fromEmail,
-    replyTo: patch.replyTo?.trim().slice(0, 160) || current.replyTo,
+    fromEmail: patch.fromEmail !== undefined && patch.fromEmail.trim()
+      ? patch.fromEmail.trim().slice(0, 160)
+      : current.fromEmail,
+    replyTo: patch.replyTo !== undefined && patch.replyTo.trim()
+      ? patch.replyTo.trim().slice(0, 160)
+      : current.replyTo,
     smtpHost: patch.smtpHost !== undefined ? patch.smtpHost.trim().slice(0, 200) : current.smtpHost,
     smtpPort:
       patch.smtpPort !== undefined && Number.isFinite(Number(patch.smtpPort))
@@ -593,6 +654,16 @@ export async function updateEmailDeliverySettings(patch: {
       patch.emailWebhookSecret !== '********'
         ? patch.emailWebhookSecret.slice(0, 500)
         : current.emailWebhookSecret,
+    resendApiKey:
+      patch.resendApiKey !== undefined &&
+      patch.resendApiKey !== '' &&
+      patch.resendApiKey !== '********'
+        ? patch.resendApiKey.trim().slice(0, 500)
+        : current.resendApiKey,
+    adminAlertEmail:
+      patch.adminAlertEmail !== undefined
+        ? patch.adminAlertEmail.trim().toLowerCase().slice(0, 160)
+        : current.adminAlertEmail,
     notifyAdminOnEvents:
       typeof patch.notifyAdminOnEvents === 'boolean'
         ? patch.notifyAdminOnEvents
@@ -617,6 +688,8 @@ export async function updateEmailDeliverySettings(patch: {
         smtpPass: next.smtpPass,
         emailWebhookUrl: next.emailWebhookUrl,
         emailWebhookSecret: next.emailWebhookSecret,
+        resendApiKey: next.resendApiKey,
+        adminAlertEmail: next.adminAlertEmail,
         notifyAdminOnEvents: next.notifyAdminOnEvents,
         updatedAt: new Date(),
       })
@@ -634,6 +707,8 @@ export async function updateEmailDeliverySettings(patch: {
           smtpPass: next.smtpPass,
           emailWebhookUrl: next.emailWebhookUrl,
           emailWebhookSecret: next.emailWebhookSecret,
+          resendApiKey: next.resendApiKey,
+          adminAlertEmail: next.adminAlertEmail,
           notifyAdminOnEvents: next.notifyAdminOnEvents,
           updatedAt: new Date(),
         },

@@ -62,6 +62,7 @@ export const users = pgTable('users', {
   cryptoBalances: jsonb('crypto_balances').$type<DbCryptoBalances>().notNull(),
   kycStatus: text('kyc_status').notNull().default('Unverified'),
   kycSubmission: jsonb('kyc_submission').$type<DbKycSubmission | null>(),
+  emailVerified: boolean('email_verified').notNull().default(false),
   accountStatus: text('account_status').notNull().default('Active'),
   lastLoginAt: text('last_login_at'),
   createdAt: text('created_at').notNull(),
@@ -192,6 +193,19 @@ export const passwordResets = pgTable('password_resets', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const emailVerifications = pgTable('email_verifications', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  email: text('email').notNull(),
+  codeHash: text('code_hash').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  expiresAt: timestamp('expires_at').notNull(),
+  used: boolean('used').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const emailTemplates = pgTable('email_templates', {
   id: text('id').primaryKey(),
   eventKey: text('event_key').notNull().unique(),
@@ -234,6 +248,8 @@ export const emailDeliverySettings = pgTable('email_delivery_settings', {
   smtpPass: text('smtp_pass').notNull().default(''),
   emailWebhookUrl: text('email_webhook_url').notNull().default(''),
   emailWebhookSecret: text('email_webhook_secret').notNull().default(''),
+  resendApiKey: text('resend_api_key').notNull().default(''),
+  adminAlertEmail: text('admin_alert_email').notNull().default(''),
   notifyAdminOnEvents: boolean('notify_admin_on_events').notNull().default(true),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

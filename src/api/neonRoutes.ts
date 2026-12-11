@@ -9,6 +9,7 @@ import {
   claimAdminPassword,
   claimTransferRequestInNeon,
   completePasswordResetInNeon,
+  createEmailVerificationCodeInNeon,
   createPasswordResetCodeInNeon,
   createTicketInNeon,
   decideKycInNeon,
@@ -16,6 +17,7 @@ import {
   declineWithdrawalInNeon,
   deleteCryptoWalletInNeon,
   executeSwapInNeon,
+  getAdminAlertTargetEmailInNeon,
   getAdminSetupStatus,
   getPlatformSettingsInNeon,
   getSyncedStateForUser,
@@ -38,6 +40,7 @@ import {
   updateAvatarInNeon,
   updatePlatformSettingsInNeon,
   updateProfileAndJointInNeon,
+  verifyEmailCodeInNeon,
   type RepoCryptoWallet,
 } from '../db/neonRepo.ts';
 import {
@@ -160,28 +163,115 @@ export function createNeonApiRouter(): Router {
       const token = await createSessionForUser(user.id);
       setSessionCookie(req, res, token);
 
-      await dispatchPortalAutomation({
-        eventKey: 'user.registered',
+      const verification = await createEmailVerificationCodeInNeon({ userId: user.id });
+      const verificationDispatch = await dispatchPortalAutomation({
+        eventKey: 'auth.email_verification',
         recipientEmail: user.email,
-        adminCopyEmail: BOOTSTRAPPED_ADMIN_EMAIL,
         variables: {
           name: user.name,
-          username: user.username || user.name,
           email: user.email,
-          country: user.country || 'Not specified',
-          referralCode: user.referralCode,
+          code: verification.code,
         },
         webhookData: {
           userId: user.id,
-          name: user.name,
-          username: user.username,
           email: user.email,
-          country: user.country,
-          referralCode: user.referralCode,
+          issuedAt: new Date().toISOString(),
         },
       });
 
-      res.status(201).json({ token, user });
+      res.status(201).json({
+        token,
+        user,
+        verificationRequired: true,
+        verificationEmailSent: verificationDispatch.primaryDelivered,
+        verificationEmailError: verificationDispatch.primaryError,
+      });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  router.post('/auth/verify-email', async (req, res) => {
+    if (!verifyMutationOriginOrHeader(req)) {
+      return res.status(403).json({ error: 'Forbidden: Invalid request origin' });
+    }
+    try {
+      const body = parseJsonBody<{ email?: string; code?: string }>(req);
+      const { token } = extractAuthToken(req);
+      const sessionUserId = token ? await lookupSessionUserId(token) : null;
+      const verifiedUser = await verifyEmailCodeInNeon({
+        userId: sessionUserId || undefined,
+        email: body.email ? String(body.email) : undefined,
+        code: String(body.code || ''),
+      });
+
+      const adminInbox = await getAdminAlertTargetEmailInNeon();
+      void dispatchPortalAutomation({
+        eventKey: 'user.registered',
+        recipientEmail: verifiedUser.email,
+        adminCopyEmail: adminInbox,
+        variables: {
+          name: verifiedUser.name,
+          username: verifiedUser.username || verifiedUser.name,
+          email: verifiedUser.email,
+          country: verifiedUser.country || 'Not specified',
+          referralCode: verifiedUser.referralCode,
+        },
+        webhookData: {
+          userId: verifiedUser.id,
+          name: verifiedUser.name,
+          username: verifiedUser.username,
+          email: verifiedUser.email,
+          country: verifiedUser.country,
+          referralCode: verifiedUser.referralCode,
+          emailVerified: true,
+        },
+      });
+
+      res.json({ ok: true, user: verifiedUser });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  router.post('/auth/resend-verification', async (req, res) => {
+    if (!verifyMutationOriginOrHeader(req)) {
+      return res.status(403).json({ error: 'Forbidden: Invalid request origin' });
+    }
+    try {
+      const body = parseJsonBody<{ email?: string }>(req);
+      const { token } = extractAuthToken(req);
+      const sessionUserId = token ? await lookupSessionUserId(token) : null;
+      const issued = await createEmailVerificationCodeInNeon({
+        userId: sessionUserId || undefined,
+        email: body.email ? String(body.email) : undefined,
+      });
+
+      if (issued.alreadyVerified) {
+        return res.json({ ok: true, alreadyVerified: true, user: issued.user, emailSent: true });
+      }
+
+      const dispatchRes = await dispatchPortalAutomation({
+        eventKey: 'auth.email_verification',
+        recipientEmail: issued.user.email,
+        variables: {
+          name: issued.user.name,
+          email: issued.user.email,
+          code: issued.code,
+        },
+        webhookData: {
+          userId: issued.user.id,
+          email: issued.user.email,
+          resentAt: new Date().toISOString(),
+        },
+      });
+
+      res.json({
+        ok: true,
+        alreadyVerified: false,
+        emailSent: dispatchRes.primaryDelivered,
+        errorMessage: dispatchRes.primaryError,
+      });
     } catch (err) {
       sendError(res, err, 400);
     }
@@ -353,11 +443,14 @@ export function createNeonApiRouter(): Router {
       });
 
       if (depositStatus === 'Pending') {
-        const owner = await getUserPublicByIdInNeon(req.user.id);
+        const [owner, adminInbox] = await Promise.all([
+          getUserPublicByIdInNeon(req.user.id),
+          getAdminAlertTargetEmailInNeon(),
+        ]);
         void dispatchPortalAutomation({
           eventKey: 'deposit.submitted',
           recipientEmail: owner?.email || req.user.email,
-          adminCopyEmail: BOOTSTRAPPED_ADMIN_EMAIL,
+          adminCopyEmail: adminInbox,
           variables: {
             name: owner?.name || req.user.name,
             email: owner?.email || req.user.email,
@@ -408,11 +501,14 @@ export function createNeonApiRouter(): Router {
         destination,
       });
 
-      const owner = await getUserPublicByIdInNeon(req.user.id);
+      const [owner, adminInbox] = await Promise.all([
+        getUserPublicByIdInNeon(req.user.id),
+        getAdminAlertTargetEmailInNeon(),
+      ]);
       void dispatchPortalAutomation({
         eventKey: 'withdrawal.requested',
         recipientEmail: owner?.email || req.user.email,
-        adminCopyEmail: BOOTSTRAPPED_ADMIN_EMAIL,
+        adminCopyEmail: adminInbox,
         variables: {
           name: owner?.name || req.user.name,
           email: owner?.email || req.user.email,
@@ -481,10 +577,14 @@ export function createNeonApiRouter(): Router {
         note: body.note ? String(body.note) : undefined,
       });
 
-      const senderAfter = await getUserPublicByIdInNeon(req.user.id);
+      const [senderAfter, adminInbox] = await Promise.all([
+        getUserPublicByIdInNeon(req.user.id),
+        getAdminAlertTargetEmailInNeon(),
+      ]);
       void dispatchPortalAutomation({
         eventKey: 'transfer.sent',
         recipientEmail: senderAfter?.email || req.user.email,
+        adminCopyEmail: adminInbox,
         variables: {
           name: senderAfter?.name || req.user.name,
           email: senderAfter?.email || req.user.email,
@@ -527,10 +627,14 @@ export function createNeonApiRouter(): Router {
       });
 
       if (beforeClaim && beforeClaim.toUid === req.user.id) {
-        const recipient = await getUserPublicByIdInNeon(req.user.id);
+        const [recipient, adminInbox] = await Promise.all([
+          getUserPublicByIdInNeon(req.user.id),
+          getAdminAlertTargetEmailInNeon(),
+        ]);
         void dispatchPortalAutomation({
           eventKey: 'transfer.received',
           recipientEmail: recipient?.email || req.user.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: recipient?.name || req.user.name,
             fromName: beforeClaim.fromName,
@@ -603,10 +707,14 @@ export function createNeonApiRouter(): Router {
         prices,
       });
 
-      const owner = await getUserPublicByIdInNeon(req.user.id);
+      const [owner, adminInbox] = await Promise.all([
+        getUserPublicByIdInNeon(req.user.id),
+        getAdminAlertTargetEmailInNeon(),
+      ]);
       void dispatchPortalAutomation({
         eventKey: 'swap.completed',
         recipientEmail: owner?.email || req.user.email,
+        adminCopyEmail: adminInbox,
         variables: {
           name: owner?.name || req.user.name,
           email: owner?.email || req.user.email,
@@ -673,10 +781,14 @@ export function createNeonApiRouter(): Router {
         autoCompound: Boolean(body.autoCompound),
       });
 
-      const owner = await getUserPublicByIdInNeon(req.user.id);
+      const [owner, adminInbox] = await Promise.all([
+        getUserPublicByIdInNeon(req.user.id),
+        getAdminAlertTargetEmailInNeon(),
+      ]);
       void dispatchPortalAutomation({
         eventKey: 'investment.activated',
         recipientEmail: owner?.email || req.user.email,
+        adminCopyEmail: adminInbox,
         variables: {
           name: owner?.name || req.user.name,
           investmentId: id,
@@ -765,6 +877,7 @@ export function createNeonApiRouter(): Router {
       });
 
       if (result.settledCount > 0) {
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         for (const [uid, info] of Object.entries(result.userSummary)) {
           if (!isAdmin && uid !== req.user.id) continue;
           if (!info || info.profitDelta <= 0) continue;
@@ -773,6 +886,7 @@ export function createNeonApiRouter(): Router {
           void dispatchPortalAutomation({
             eventKey: 'roi.settled',
             recipientEmail: targetUser.email,
+            adminCopyEmail: adminInbox,
             variables: {
               name: targetUser.name,
               email: targetUser.email,
@@ -917,10 +1031,11 @@ export function createNeonApiRouter(): Router {
         submission: body.submission,
       });
 
+      const adminInbox = await getAdminAlertTargetEmailInNeon();
       void dispatchPortalAutomation({
         eventKey: 'kyc.submitted',
         recipientEmail: req.user.email,
-        adminCopyEmail: BOOTSTRAPPED_ADMIN_EMAIL,
+        adminCopyEmail: adminInbox,
         variables: {
           name: req.user.name,
           legalName: body.submission.legalName,
@@ -1073,9 +1188,11 @@ export function createNeonApiRouter(): Router {
       const tx = await getTransactionByIdInNeon(txId);
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
       if (tx && owner) {
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         void dispatchPortalAutomation({
           eventKey: 'deposit.approved',
           recipientEmail: owner.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: owner.name,
             txId: tx.id,
@@ -1112,9 +1229,11 @@ export function createNeonApiRouter(): Router {
       const tx = await getTransactionByIdInNeon(txId);
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
       if (tx && owner) {
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         void dispatchPortalAutomation({
           eventKey: 'deposit.declined',
           recipientEmail: owner.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: owner.name,
             email: owner.email,
@@ -1149,9 +1268,11 @@ export function createNeonApiRouter(): Router {
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
       if (tx && owner) {
         const destination = (tx.note || '').replace(/^Destination:\s*/i, '') || 'Designated payout address';
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         void dispatchPortalAutomation({
           eventKey: 'withdrawal.approved',
           recipientEmail: owner.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: owner.name,
             email: owner.email,
@@ -1189,9 +1310,11 @@ export function createNeonApiRouter(): Router {
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
       if (tx && owner) {
         const reasonDisplay = cleanReason || 'Declined during administrative review';
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         void dispatchPortalAutomation({
           eventKey: 'withdrawal.declined',
           recipientEmail: owner.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: owner.name,
             email: owner.email,
@@ -1246,6 +1369,7 @@ export function createNeonApiRouter(): Router {
       });
 
       if (result.settledCount > 0) {
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         for (const [uid, info] of Object.entries(result.userSummary)) {
           if (!info || info.profitDelta <= 0) continue;
           const targetUser = await getUserPublicByIdInNeon(uid);
@@ -1253,6 +1377,7 @@ export function createNeonApiRouter(): Router {
           void dispatchPortalAutomation({
             eventKey: 'roi.settled',
             recipientEmail: targetUser.email,
+            adminCopyEmail: adminInbox,
             variables: {
               name: targetUser.name,
               email: targetUser.email,
@@ -1337,9 +1462,11 @@ export function createNeonApiRouter(): Router {
 
       const targetUser = await getUserPublicByIdInNeon(targetUserId);
       if (targetUser) {
+        const adminInbox = await getAdminAlertTargetEmailInNeon();
         void dispatchPortalAutomation({
           eventKey: 'balance.adjusted',
           recipientEmail: targetUser.email,
+          adminCopyEmail: adminInbox,
           variables: {
             name: targetUser.name,
             email: targetUser.email,
@@ -1501,6 +1628,8 @@ export function createNeonApiRouter(): Router {
           smtpPass?: string;
           emailWebhookUrl?: string;
           emailWebhookSecret?: string;
+          resendApiKey?: string;
+          adminAlertEmail?: string;
           notifyAdminOnEvents?: boolean;
         }>(req);
 
@@ -1510,9 +1639,56 @@ export function createNeonApiRouter(): Router {
             return res.status(400).json({ error: safe.reason || 'Invalid Email Webhook URL.' });
           }
         }
+        if (body.adminAlertEmail && body.adminAlertEmail.trim() && !body.adminAlertEmail.includes('@')) {
+          return res.status(400).json({ error: 'Enter a valid Admin Notification Inbox email address.' });
+        }
 
         const mailSettings = await updateEmailDeliverySettings(body);
         res.json({ mailSettings });
+      } catch (err) {
+        sendError(res, err, 400);
+      }
+    }
+  );
+
+  router.post(
+    '/neon/admin/automation/mail-test',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res) => {
+      try {
+        const body = parseJsonBody<{ toEmail?: string }>(req);
+        const settings = await getRawEmailDeliverySettings();
+        const fallbackInbox =
+          settings.adminAlertEmail ||
+          req.user?.email ||
+          (await getAdminAlertTargetEmailInNeon()) ||
+          '';
+        const toEmail = String(body.toEmail || fallbackInbox).trim().toLowerCase();
+        if (!toEmail || !toEmail.includes('@')) {
+          return res.status(400).json({ error: 'Provide a valid recipient inbox email address for the test.' });
+        }
+
+        const escHtml = (v: string) =>
+          v
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+        const log = await dispatchEmailWithSettings({
+          eventKey: 'system.mail_diagnostic',
+          toEmail,
+          subject: 'AssetCrest Resend / Mail Delivery Verification',
+          html: `<div style="font-family:sans-serif;padding:20px;color:#1e293b;">
+            <h2 style="margin:0 0 12px;color:#23446c;">AssetCrest Mail Delivery Active</h2>
+            <p style="margin:0 0 10px;">Your portal email transport delivered this diagnostic message successfully to <strong>${escHtml(toEmail)}</strong>.</p>
+            <p style="margin:0;font-size:12px;color:#64748b;">Sender: ${escHtml(settings.fromName)} &lt;${escHtml(settings.fromEmail)}&gt;</p>
+          </div>`,
+          text: `AssetCrest Mail Delivery Active\n\nDelivered successfully to ${toEmail}.\nSender: ${settings.fromName} <${settings.fromEmail}>`,
+          variables: { toEmail },
+        });
+        res.json({ log });
       } catch (err) {
         sendError(res, err, 400);
       }

@@ -58,6 +58,7 @@ import { AppQRCode } from '@/src/backend/components/AppQRCode';
 import {
   AdminSignInPage,
   AuthModal,
+  EmailVerificationScreen,
   KycInspectModal,
   ReceiptPreviewModal,
   SignInPage,
@@ -1910,6 +1911,23 @@ export default function AssetCrestPortal() {
             </div>
           </div>
         </main>
+      </div>
+    );
+  }
+
+  if (isCloudMode && activeUser.role !== 'admin' && activeUser.emailVerified === false) {
+    return (
+      <div className="min-h-screen flex flex-col bg-white text-[#141824]">
+        {sharedModalsAndToasts}
+        <EmailVerificationScreen
+          email={activeUser.email}
+          name={activeUser.name}
+          onNotify={notify}
+          onVerified={handleAuthSuccess}
+          onSignOut={() => {
+            void handleSignOut();
+          }}
+        />
       </div>
     );
   }

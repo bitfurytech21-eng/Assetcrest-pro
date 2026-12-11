@@ -19,6 +19,8 @@ import {
   Eye,
   EyeOff,
   ChevronDown,
+  MailCheck,
+  RefreshCw,
 } from 'lucide-react';
 import {
   appendActivityLog,
@@ -33,12 +35,15 @@ import {
   PageTab,
 } from '@/src/backend/lib/assetcrest-store';
 import {
+  getLastVerificationDeliveryInfo,
   neonClaimAdmin,
   neonForgotPassword,
   neonGetAdminStatus,
   neonLogin,
   neonRegister,
+  neonResendVerification,
   neonResetPassword,
+  neonVerifyEmail,
   signOutCloud,
 } from '@/src/backend/lib/neon-client';
 import { EmptyState, ErrorAlertBanner } from '@/src/backend/components/UIStates';
@@ -212,7 +217,17 @@ function SignUpFormFields({
         }),
       }));
 
-      onNotify('Registration successful! Welcome to AssetCrest.', 'success');
+      const delivery = getLastVerificationDeliveryInfo();
+      if (delivery?.sent) {
+        onNotify(`Account created! Enter the 6-digit code sent to ${cleanEmail}.`, 'success');
+      } else {
+        onNotify(
+          delivery?.error
+            ? `Account created, but verification email could not be sent (${delivery.error}).`
+            : 'Account created! Please verify your email address to continue.',
+          'info'
+        );
+      }
       onAuthSuccess?.();
     } catch (err: any) {
       reportError(err?.message || 'Unable to complete registration. Please try again.');
@@ -445,6 +460,184 @@ export function SignUpPage({
           onSwitchToSignIn={onSwitchToSignIn}
           showInlineError
         />
+      </div>
+    </div>
+  );
+}
+
+interface EmailVerificationScreenProps {
+  email: string;
+  name?: string;
+  onNotify: (msg: string, tone?: 'success' | 'info' | 'error') => void;
+  onVerified: () => void;
+  onSignOut: () => void;
+}
+
+export function EmailVerificationScreen({
+  email,
+  name,
+  onNotify,
+  onVerified,
+  onSignOut,
+}: EmailVerificationScreenProps) {
+  const [code, setCode] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [cooldownSec, setCooldownSec] = useState(0);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [deliveryNotice, setDeliveryNotice] = useState<{ sent: boolean; error?: string } | null>(() =>
+    getLastVerificationDeliveryInfo()
+  );
+
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const t = window.setTimeout(() => setCooldownSec((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [cooldownSec]);
+
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (verifying) return;
+    const cleanCode = code.replace(/\D/g, '').slice(0, 6);
+    if (cleanCode.length !== 6) {
+      setErrorMsg('Enter the 6-digit verification code from your inbox.');
+      return;
+    }
+    setErrorMsg('');
+    setVerifying(true);
+    try {
+      const updatedUser = await neonVerifyEmail({ email, code: cleanCode });
+      updateAssetCrestStore((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === updatedUser.id ? { ...u, emailVerified: true } : u
+        ),
+      }));
+      onNotify('Email verified! Welcome to your AssetCrest dashboard.', 'success');
+      onVerified();
+    } catch (err: any) {
+      const msg = err?.message || 'Verification failed. Check your 6-digit code and try again.';
+      setErrorMsg(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleResend = async () => {
+    if (resending || cooldownSec > 0) return;
+    setErrorMsg('');
+    setResending(true);
+    try {
+      const res = await neonResendVerification(email);
+      if (res.alreadyVerified) {
+        onNotify('Your email address is already verified.', 'success');
+        onVerified();
+        return;
+      }
+      setDeliveryNotice({ sent: Boolean(res.emailSent), error: res.errorMessage });
+      if (res.emailSent) {
+        setCooldownSec(30);
+        onNotify(`A fresh 6-digit verification code was sent to ${email}.`, 'success');
+      } else {
+        const msg = res.errorMessage || 'Email provider failed to send verification code.';
+        setErrorMsg(msg);
+        onNotify(msg, 'error');
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Could not resend verification email.';
+      setErrorMsg(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setResending(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-white text-[#141824] flex flex-col">
+      <div className="w-full max-w-[680px] mx-auto px-6 sm:px-10 pt-7 sm:pt-10 pb-12 flex-1 flex flex-col justify-start">
+        <AssetCrestAuthBanner large />
+
+        <div className="mt-10 sm:mt-12 bg-white border border-[#e2e8f0] rounded-xl p-6 sm:p-8 shadow-sm space-y-6">
+          <div className="text-center space-y-2">
+            <div className="mx-auto h-12 w-12 rounded-full bg-[#e8f1f8] text-[#345485] flex items-center justify-center">
+              <MailCheck className="h-6 w-6" />
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-bold text-[#141824] tracking-tight">
+              Verify Your Email Address
+            </h1>
+            <p className="text-sm text-[#475569] leading-relaxed">
+              {name ? `Hi ${name}, enter` : 'Enter'} the 6-digit verification code sent to{' '}
+              <strong className="text-[#141824] font-semibold">{email}</strong> to activate your investor portal.
+            </p>
+          </div>
+
+          {deliveryNotice && !deliveryNotice.sent && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1">
+              <p className="font-semibold">Verification Email Delivery Issue</p>
+              <p>
+                {deliveryNotice.error ||
+                  'Our mail server could not deliver the initial verification code. Please check your sender configuration in Admin Automation or click Resend Code.'}
+              </p>
+            </div>
+          )}
+
+          {errorMsg && <ErrorAlertBanner message={errorMsg} onDismiss={() => setErrorMsg('')} />}
+
+          <form onSubmit={handleVerify} className="space-y-4">
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-[#64748b] mb-2 text-center">
+                6-Digit Email Verification Code
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                required
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                aria-label="6-Digit Email Verification Code"
+                className="w-full h-16 px-4 rounded-xl border border-[#cbd5e1] bg-[#f8fafc] text-center font-mono text-3xl font-bold tracking-[0.45em] text-[#141824] placeholder:text-[#cbd5e1] focus:outline-none focus:border-[#345485] focus:ring-2 focus:ring-[#345485]/15"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={verifying}
+              className="w-full h-13 rounded-xl bg-[#345485] hover:bg-[#2a4570] text-white text-base font-semibold transition cursor-pointer disabled:opacity-60"
+            >
+              {verifying ? 'Verifying Email...' : 'Verify Email & Continue'}
+            </button>
+          </form>
+
+          <div className="pt-2 border-t border-[#e2e8f0] flex flex-wrap items-center justify-between gap-3 text-xs">
+            <button
+              type="button"
+              disabled={resending || cooldownSec > 0}
+              onClick={() => void handleResend()}
+              className="inline-flex items-center gap-1.5 font-semibold text-[#345485] hover:underline disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
+              <span>
+                {cooldownSec > 0
+                  ? `Resend Code in ${cooldownSec}s`
+                  : resending
+                  ? 'Sending Code...'
+                  : 'Resend Verification Code'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="font-medium text-[#64748b] hover:text-[#141824] cursor-pointer"
+            >
+              Sign Out / Switch Email
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

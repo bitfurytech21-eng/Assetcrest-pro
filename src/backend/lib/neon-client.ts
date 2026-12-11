@@ -240,6 +240,12 @@ export async function neonClaimAdmin(password: string, email?: string): Promise<
   return res.user;
 }
 
+let lastVerificationDeliveryInfo: { sent: boolean; error?: string } | null = null;
+
+export function getLastVerificationDeliveryInfo(): { sent: boolean; error?: string } | null {
+  return lastVerificationDeliveryInfo;
+}
+
 export async function neonRegister(params: {
   username: string;
   name: string;
@@ -249,10 +255,20 @@ export async function neonRegister(params: {
   referredBy?: string;
   password: string;
 }): Promise<UserAccount> {
-  const res = await apiRequest<{ token: string; user: UserAccount }>('/api/auth/register', {
+  const res = await apiRequest<{
+    token: string;
+    user: UserAccount;
+    verificationRequired?: boolean;
+    verificationEmailSent?: boolean;
+    verificationEmailError?: string;
+  }>('/api/auth/register', {
     method: 'POST',
     body: params,
   });
+  lastVerificationDeliveryInfo = {
+    sent: Boolean(res.verificationEmailSent),
+    error: res.verificationEmailError,
+  };
   inMemoryAuthToken = res.token;
   emitState({
     neonSessionUser: res.user,
@@ -264,6 +280,57 @@ export async function neonRegister(params: {
   await flushPendingLocationLogs();
   await refreshNeonSync();
   return res.user;
+}
+
+export async function neonVerifyEmail(params: {
+  email?: string;
+  code: string;
+}): Promise<UserAccount> {
+  const res = await apiRequest<{ ok: boolean; user: UserAccount }>('/api/auth/verify-email', {
+    method: 'POST',
+    body: params,
+  });
+  lastVerificationDeliveryInfo = null;
+  emitState({
+    neonSessionUser: res.user,
+    cloudUser: res.user,
+    isAdmin: res.user.role === 'admin',
+    loading: false,
+  });
+  await refreshNeonSync();
+  return res.user;
+}
+
+export async function neonResendVerification(email?: string): Promise<{
+  ok: boolean;
+  alreadyVerified?: boolean;
+  emailSent?: boolean;
+  errorMessage?: string;
+  user?: UserAccount;
+}> {
+  const res = await apiRequest<{
+    ok: boolean;
+    alreadyVerified?: boolean;
+    emailSent?: boolean;
+    errorMessage?: string;
+    user?: UserAccount;
+  }>('/api/auth/resend-verification', {
+    method: 'POST',
+    body: { email },
+  });
+  lastVerificationDeliveryInfo = {
+    sent: Boolean(res.emailSent),
+    error: res.errorMessage,
+  };
+  if (res.alreadyVerified && res.user) {
+    emitState({
+      neonSessionUser: res.user,
+      cloudUser: res.user,
+      loading: false,
+    });
+    await refreshNeonSync();
+  }
+  return res;
 }
 
 export async function neonLogin(identifier: string, password: string): Promise<UserAccount> {
@@ -789,6 +856,8 @@ export interface EmailDeliverySettings {
   smtpUser: string;
   hasSmtpPass: boolean;
   hasResendApiKey: boolean;
+  resendKeySource?: 'env' | 'settings' | 'smtp_resend' | 'none';
+  adminAlertEmail: string;
   emailWebhookUrl: string;
   hasEmailWebhookSecret: boolean;
   notifyAdminOnEvents: boolean;
@@ -867,6 +936,8 @@ export async function cloudSaveMailSettings(patch: {
   smtpPass?: string;
   emailWebhookUrl?: string;
   emailWebhookSecret?: string;
+  resendApiKey?: string;
+  adminAlertEmail?: string;
   notifyAdminOnEvents?: boolean;
 }): Promise<EmailDeliverySettings> {
   const res = await apiRequest<{ mailSettings: EmailDeliverySettings }>(
@@ -877,6 +948,19 @@ export async function cloudSaveMailSettings(patch: {
     }
   );
   return res.mailSettings;
+}
+
+export async function cloudSendDiagnosticTestEmail(
+  toEmail?: string
+): Promise<AutomationDeliveryLog> {
+  const res = await apiRequest<{ log: AutomationDeliveryLog }>(
+    '/api/neon/admin/automation/mail-test',
+    {
+      method: 'POST',
+      body: { toEmail },
+    }
+  );
+  return res.log;
 }
 
 export async function cloudSaveWebhookEndpoint(payload: {

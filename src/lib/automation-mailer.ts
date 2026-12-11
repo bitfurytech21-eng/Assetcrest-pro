@@ -163,6 +163,17 @@ export function signWebhookPayload(secret: string, timestampSec: string, rawBody
   return `sha256=${hmac}`;
 }
 
+function resolveResendApiKey(settings: EmailDeliverySettingsRecord): string {
+  const envKey = process.env.RESEND_API_KEY?.trim();
+  if (envKey) return envKey;
+  const savedKey = settings.resendApiKey?.trim();
+  if (savedKey) return savedKey;
+  if (settings.smtpHost.toLowerCase().includes('resend') && settings.smtpPass.trim().startsWith('re_')) {
+    return settings.smtpPass.trim();
+  }
+  return '';
+}
+
 async function deliverViaResend(
   settings: EmailDeliverySettingsRecord,
   toEmail: string,
@@ -170,13 +181,13 @@ async function deliverViaResend(
   html: string,
   text: string
 ): Promise<{ ok: boolean; httpStatus?: number; error?: string }> {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const apiKey = resolveResendApiKey(settings);
   if (!apiKey) return { ok: false, error: 'RESEND_API_KEY is not configured' };
 
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || settings.fromEmail;
+  const fromEmail = settings.fromEmail?.trim() || process.env.RESEND_FROM_EMAIL?.trim() || '';
   const fromName = settings.fromName || 'AssetCrest';
   if (!fromEmail || !fromEmail.includes('@')) {
-    return { ok: false, error: 'A verified RESEND_FROM_EMAIL sender is required' };
+    return { ok: false, error: 'A verified From Email sender address is required for Resend' };
   }
 
   try {
@@ -198,10 +209,17 @@ async function deliverViaResend(
       signal: AbortSignal.timeout(15000),
     });
     const responseText = await response.text().catch(() => '');
+    let parsedErr = responseText;
+    try {
+      const jsonErr = JSON.parse(responseText);
+      if (jsonErr?.message) parsedErr = String(jsonErr.message);
+    } catch {
+      // keep raw text
+    }
     return {
       ok: response.ok,
       httpStatus: response.status,
-      error: response.ok ? undefined : `Resend HTTP ${response.status}: ${responseText.slice(0, 180)}`,
+      error: response.ok ? undefined : `Resend HTTP ${response.status}: ${parsedErr.slice(0, 240)}`,
     };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Resend request failed' };
@@ -324,11 +342,9 @@ export async function dispatchEmailWithSettings(params: {
   let errorMessage: string | undefined;
 
   let smtpFailed = false;
-  const resendConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
-  // An explicit Resend API key selects Resend as the primary provider unless webhook-only mode was chosen.
-  // Production default: when Resend credentials exist, use Resend automatically regardless
-  // of stale database/admin delivery-mode settings. Admin configuration is optional.
-  const tryResend = resendConfigured;
+  const resendConfigured = Boolean(resolveResendApiKey(settings));
+  // Try Resend REST API automatically whenever a Resend key is available (env, saved settings, or smtp.resend.com password).
+  const tryResend = resendConfigured && settings.mode !== 'webhook';
   const trySmtp = canSmtp && (settings.mode === 'smtp' || settings.mode === 'auto' || (resendConfigured && smtpFailed));
   let delivered = false;
   let attemptedDelivery = false;
@@ -478,13 +494,25 @@ async function triggerWebhookEndpoint(
   });
 }
 
+export interface PortalAutomationDispatchResult {
+  primaryDelivered: boolean;
+  primaryError?: string;
+  adminDelivered: boolean;
+  adminError?: string;
+}
+
 export async function dispatchPortalAutomation(params: {
   eventKey: string;
   recipientEmail?: string;
   variables?: Record<string, string | number | undefined>;
   webhookData?: Record<string, unknown>;
   adminCopyEmail?: string;
-}): Promise<void> {
+}): Promise<PortalAutomationDispatchResult> {
+  const result: PortalAutomationDispatchResult = {
+    primaryDelivered: false,
+    adminDelivered: false,
+  };
+
   try {
     const [tpl, settings, webhooks] = await Promise.all([
       getEmailTemplateByEventKey(params.eventKey),
@@ -496,20 +524,24 @@ export async function dispatchPortalAutomation(params: {
       null;
 
     if (params.recipientEmail && (!tpl || !tpl.enabled)) {
+      const msg = !tpl
+        ? 'No email template exists for this event key.'
+        : 'Email template is disabled in Admin Automation.';
+      result.primaryError = msg;
       await appendAutomationDeliveryLog({
         kind: 'email',
         eventKey: params.eventKey,
         target: params.recipientEmail,
         subjectOrMethod: 'Template dispatch',
         status: 'Skipped',
-        errorMessage: !tpl ? 'No email template exists for this event key.' : 'Email template is disabled in Admin Automation.',
+        errorMessage: msg,
         payloadPreview: JSON.stringify({ eventKey: params.eventKey }),
       });
     }
 
     if (tpl && tpl.enabled && params.recipientEmail) {
       renderedEmail = renderEmailTemplate(tpl, params.variables || {});
-      await dispatchEmailWithSettings({
+      const primaryLog = await dispatchEmailWithSettings({
         eventKey: params.eventKey,
         toEmail: params.recipientEmail,
         subject: renderedEmail.subject,
@@ -517,20 +549,34 @@ export async function dispatchPortalAutomation(params: {
         text: renderedEmail.text,
         variables: params.variables,
       });
+      result.primaryDelivered = primaryLog.status === 'Sent';
+      result.primaryError = primaryLog.errorMessage;
+
+      const resolvedAdminInbox =
+        settings.adminAlertEmail?.trim() ||
+        params.adminCopyEmail?.trim() ||
+        '';
+      const isDifferentAdminInbox =
+        Boolean(resolvedAdminInbox) &&
+        resolvedAdminInbox.toLowerCase() !== params.recipientEmail.toLowerCase();
 
       if (
         settings.notifyAdminOnEvents &&
-        params.adminCopyEmail &&
-        params.adminCopyEmail.toLowerCase() !== params.recipientEmail.toLowerCase()
+        resolvedAdminInbox &&
+        resolvedAdminInbox.includes('@') &&
+        (isDifferentAdminInbox || !result.primaryDelivered) &&
+        params.eventKey !== 'auth.email_verification'
       ) {
-        await dispatchEmailWithSettings({
+        const adminLog = await dispatchEmailWithSettings({
           eventKey: `${params.eventKey}.admin_notice`,
-          toEmail: params.adminCopyEmail,
+          toEmail: resolvedAdminInbox,
           subject: `[Admin Alert] ${renderedEmail.subject}`,
           html: renderedEmail.html,
           text: renderedEmail.text,
           variables: params.variables,
         });
+        result.adminDelivered = adminLog.status === 'Sent';
+        result.adminError = adminLog.errorMessage;
       }
     }
 
@@ -567,6 +613,7 @@ export async function dispatchPortalAutomation(params: {
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    result.primaryError = message;
     console.error(`[AssetCrest Automation] Failed dispatching ${params.eventKey}:`, err);
     await appendAutomationDeliveryLog({
       kind: 'email',
@@ -580,6 +627,8 @@ export async function dispatchPortalAutomation(params: {
       console.error('[AssetCrest Automation] Could not persist dispatch failure log:', logError);
     });
   }
+
+  return result;
 }
 
 export async function sendTestTemplateEmail(

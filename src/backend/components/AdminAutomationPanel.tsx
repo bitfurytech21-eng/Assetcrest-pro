@@ -27,6 +27,7 @@ import {
   cloudSaveEmailTemplate,
   cloudSaveMailSettings,
   cloudSaveWebhookEndpoint,
+  cloudSendDiagnosticTestEmail,
   cloudSendTestTemplateEmail,
   cloudTestWebhookEndpoint,
 } from '@/src/backend/lib/neon-client';
@@ -143,8 +144,13 @@ export function AdminAutomationPanel({
   const [smtpPass, setSmtpPass] = useState('');
   const [emailWebhookUrl, setEmailWebhookUrl] = useState('');
   const [emailWebhookSecret, setEmailWebhookSecret] = useState('');
+  const [resendApiKey, setResendApiKey] = useState('');
+  const [adminAlertEmail, setAdminAlertEmail] = useState('');
   const [notifyAdminOnEvents, setNotifyAdminOnEvents] = useState(true);
   const [savingMail, setSavingMail] = useState(false);
+  const [diagTestTarget, setDiagTestTarget] = useState(adminEmail);
+  const [sendingDiagTest, setSendingDiagTest] = useState(false);
+  const [diagResult, setDiagResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Delivery logs filter
   const [logKindFilter, setLogKindFilter] = useState<'all' | 'email' | 'webhook'>('all');
@@ -183,6 +189,13 @@ export function AdminAutomationPanel({
       setSmtpPass(data.mailSettings.hasSmtpPass ? '********' : '');
       setEmailWebhookUrl(data.mailSettings.emailWebhookUrl);
       setEmailWebhookSecret(data.mailSettings.hasEmailWebhookSecret ? '********' : '');
+      setResendApiKey(
+        data.mailSettings.resendKeySource === 'settings' ? '********' : ''
+      );
+      setAdminAlertEmail(data.mailSettings.adminAlertEmail || '');
+      if (!diagTestTarget && (data.mailSettings.adminAlertEmail || adminEmail)) {
+        setDiagTestTarget(data.mailSettings.adminAlertEmail || adminEmail);
+      }
       setNotifyAdminOnEvents(data.mailSettings.notifyAdminOnEvents);
     } catch (err: any) {
       if (err?.status === 401 || err?.status === 403) {
@@ -315,6 +328,7 @@ export function AdminAutomationPanel({
         } catch {
           failed += 1;
         }
+        await new Promise((r) => setTimeout(r, 550));
       }
       await loadAutomation();
       onNotify(
@@ -342,16 +356,46 @@ export function AdminAutomationPanel({
         smtpPass,
         emailWebhookUrl,
         emailWebhookSecret,
+        resendApiKey,
+        adminAlertEmail,
         notifyAdminOnEvents,
       });
       setSnapshot((prev) => (prev ? { ...prev, mailSettings: saved } : prev));
       setSmtpPass(saved.hasSmtpPass ? '********' : '');
       setEmailWebhookSecret(saved.hasEmailWebhookSecret ? '********' : '');
-      onNotify('SMTP and Email Relay Webhook settings saved.', 'success');
+      setResendApiKey(saved.resendKeySource === 'settings' ? '********' : '');
+      setAdminAlertEmail(saved.adminAlertEmail || '');
+      onNotify('Resend, SMTP, and Admin Notification Inbox settings saved.', 'success');
     } catch (err: any) {
       onNotify(err?.message || 'Failed to update mail delivery settings.', 'error');
     } finally {
       setSavingMail(false);
+    }
+  };
+
+  const handleSendDiagnosticMail = async () => {
+    const target = (diagTestTarget || adminAlertEmail || adminEmail).trim();
+    if (!target || !target.includes('@')) {
+      onNotify('Enter a valid destination email address to test inbox delivery.', 'error');
+      return;
+    }
+    setSendingDiagTest(true);
+    setDiagResult(null);
+    try {
+      const log = await cloudSendDiagnosticTestEmail(target);
+      const ok = log.status === 'Sent';
+      const text = ok
+        ? `Delivered to ${target} via configured mail transport.`
+        : log.errorMessage || `Delivery status: ${log.status}`;
+      setDiagResult({ ok, text });
+      onNotify(text, ok ? 'success' : 'error');
+      await loadAutomation();
+    } catch (err: any) {
+      const msg = err?.message || 'Test email request failed.';
+      setDiagResult({ ok: false, text: msg });
+      onNotify(msg, 'error');
+    } finally {
+      setSendingDiagTest(false);
     }
   };
 
@@ -510,7 +554,7 @@ export function AdminAutomationPanel({
           </p>
           <p className="text-lg font-bold font-mono mt-1">
             {snapshot?.templates.filter((t) => t.enabled).length ?? 0} /{' '}
-            {snapshot?.templates.length ?? 23} Active
+            {snapshot?.templates.length ?? 24} Active
           </p>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md p-4">
@@ -546,7 +590,7 @@ export function AdminAutomationPanel({
         {[
           {
             id: 'templates' as const,
-            label: `Email Templates (${snapshot?.templates.length ?? 23})`,
+            label: `Email Templates (${snapshot?.templates.length ?? 24})`,
             icon: Mail,
           },
           { id: 'webhooks' as const, label: 'Webhooks & Signing', icon: Webhook },
@@ -1094,7 +1138,14 @@ export function AdminAutomationPanel({
             </p>
             <div className="mt-2 flex flex-wrap gap-2 text-[10px] font-semibold">
               <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.hasResendApiKey ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-300'}`}>
-                Resend API key: {snapshot?.mailSettings.hasResendApiKey ? 'Configured' : 'Missing in Render'}
+                Resend API key:{' '}
+                {snapshot?.mailSettings.hasResendApiKey
+                  ? snapshot.mailSettings.resendKeySource === 'env'
+                    ? 'Configured (Server Env)'
+                    : snapshot.mailSettings.resendKeySource === 'smtp_resend'
+                    ? 'Configured (SMTP Password)'
+                    : 'Configured (Saved Settings)'
+                  : 'Not Configured'}
               </span>
               <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
                 SMTP: {snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'Configured' : 'Not fully configured'}
@@ -1128,13 +1179,17 @@ export function AdminAutomationPanel({
               />
             </div>
             <div>
-              <label className="block font-semibold mb-1">From Email Address</label>
+              <label className="block font-semibold mb-1">From Email Address (Resend Verified Sender)</label>
               <input
                 type="email"
                 value={fromEmail}
                 onChange={(e) => setFromEmail(e.target.value)}
+                placeholder="noreply@yourdomain.com or onboarding@resend.dev"
                 className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
               />
+              <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                Use a verified Resend domain address (or <span className="font-mono">onboarding@resend.dev</span> for testing to your Resend owner email).
+              </p>
             </div>
             <div>
               <label className="block font-semibold mb-1">Reply-To Address</label>
@@ -1144,6 +1199,45 @@ export function AdminAutomationPanel({
                 onChange={(e) => setReplyTo(e.target.value)}
                 className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
               />
+            </div>
+          </div>
+
+          {/* Resend Direct API & Admin Alert Inbox */}
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+            <h3 className="font-bold text-slate-800 dark:text-slate-100">
+              Resend API &amp; Admin Transaction Alert Inbox
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold mb-1">Resend API Key</label>
+                <input
+                  type="password"
+                  value={resendApiKey}
+                  onChange={(e) => setResendApiKey(e.target.value)}
+                  placeholder={
+                    snapshot?.mailSettings.resendKeySource === 'env'
+                      ? 'Configured via server RESEND_API_KEY env'
+                      : 're_xxxxxxxxxxxxxxxxxxxxxxxx'
+                  }
+                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                />
+                <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  Leave blank if <span className="font-mono">RESEND_API_KEY</span> is already set in Render/host environment variables.
+                </p>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Admin Notification Inbox Email</label>
+                <input
+                  type="email"
+                  value={adminAlertEmail}
+                  onChange={(e) => setAdminAlertEmail(e.target.value)}
+                  placeholder={adminEmail || 'your-inbox@gmail.com'}
+                  className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                />
+                <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  Receives transaction alerts (deposits, withdrawals, transfers, swaps, investments, ROI) and verified client signups.
+                </p>
+              </div>
             </div>
           </div>
 
@@ -1234,7 +1328,7 @@ export function AdminAutomationPanel({
 
           <label className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
             <span className="font-semibold">
-              Send admin alert copy on new registrations, deposits, withdrawals, KYC &amp; tickets
+              Send admin alert copy on transactions, registrations, KYC &amp; tickets
             </span>
             <input
               type="checkbox"
@@ -1243,6 +1337,42 @@ export function AdminAutomationPanel({
               className="h-4 w-4 accent-[#23446c]"
             />
           </label>
+
+          {/* Instant Inbox Test Bar */}
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+            <h3 className="font-bold text-slate-800 dark:text-slate-100">
+              Send Instant Inbox Test (Verify Resend Delivery)
+            </h3>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="email"
+                value={diagTestTarget}
+                onChange={(e) => setDiagTestTarget(e.target.value)}
+                placeholder="your-inbox@gmail.com"
+                className="flex-1 min-w-[220px] rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+              />
+              <button
+                type="button"
+                disabled={sendingDiagTest}
+                onClick={() => void handleSendDiagnosticMail()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded border border-[#23446c] text-[#23446c] dark:text-sky-300 dark:border-sky-400 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {sendingDiagTest ? 'Sending...' : 'Send Test Email'}
+              </button>
+            </div>
+            {diagResult && (
+              <p
+                className={`text-[11px] font-medium px-3 py-2 rounded ${
+                  diagResult.ok
+                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                    : 'bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-300'
+                }`}
+              >
+                {diagResult.text}
+              </p>
+            )}
+          </div>
 
           <div className="flex justify-end pt-2">
             <button

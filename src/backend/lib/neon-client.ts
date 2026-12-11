@@ -861,6 +861,14 @@ export interface EmailDeliverySettings {
   emailWebhookUrl: string;
   hasEmailWebhookSecret: boolean;
   notifyAdminOnEvents: boolean;
+  envManaged?: {
+    resendApiKey: boolean;
+    fromEmail: boolean;
+    replyTo: boolean;
+    adminAlertEmail: boolean;
+    smtp: boolean;
+    emailWebhook: boolean;
+  };
 }
 
 export interface AutomationDeliveryLog {

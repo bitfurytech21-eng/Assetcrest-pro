@@ -1134,24 +1134,24 @@ export function AdminAutomationPanel({
               Email Transport &amp; Delivery Settings
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Automatic delivery uses Resend first when configured, then SMTP, then the Email Relay Webhook as a fallback.
+              Render/server environment variables (<span className="font-mono">RESEND_API_KEY</span>, <span className="font-mono">RESEND_FROM_EMAIL</span>, <span className="font-mono">ADMIN_ALERT_EMAIL</span> / <span className="font-mono">ADMIN_EMAIL</span>, <span className="font-mono">SMTP_*</span>) automatically take priority when configured.
             </p>
             <div className="mt-2 flex flex-wrap gap-2 text-[10px] font-semibold">
               <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.hasResendApiKey ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-300'}`}>
                 Resend API key:{' '}
                 {snapshot?.mailSettings.hasResendApiKey
                   ? snapshot.mailSettings.resendKeySource === 'env'
-                    ? 'Configured (Server Env)'
+                    ? 'Active (Render / Server Env)'
                     : snapshot.mailSettings.resendKeySource === 'smtp_resend'
-                    ? 'Configured (SMTP Password)'
-                    : 'Configured (Saved Settings)'
+                    ? 'Active (SMTP Password)'
+                    : 'Active (Saved Settings)'
                   : 'Not Configured'}
               </span>
-              <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
-                SMTP: {snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'Configured' : 'Not fully configured'}
+              <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.envManaged?.fromEmail ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
+                From email: {snapshot?.mailSettings.envManaged?.fromEmail ? 'Render / Server Env' : 'Saved Settings'}
               </span>
-              <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.emailWebhookUrl ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
-                Email relay: {snapshot?.mailSettings.emailWebhookUrl ? 'Configured' : 'Not configured'}
+              <span className={`rounded-full px-2 py-1 ${snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
+                SMTP: {snapshot?.mailSettings.envManaged?.smtp ? 'Active (Render / Server Env)' : snapshot?.mailSettings.hasSmtpPass && snapshot.mailSettings.smtpHost && snapshot.mailSettings.smtpUser ? 'Configured' : 'Not configured'}
               </span>
             </div>
           </div>
@@ -1179,7 +1179,14 @@ export function AdminAutomationPanel({
               />
             </div>
             <div>
-              <label className="block font-semibold mb-1">From Email Address (Resend Verified Sender)</label>
+              <label className="block font-semibold mb-1">
+                From Email Address (Resend Verified Sender)
+                {snapshot?.mailSettings.envManaged?.fromEmail && (
+                  <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    · From Render Env
+                  </span>
+                )}
+              </label>
               <input
                 type="email"
                 value={fromEmail}
@@ -1188,11 +1195,18 @@ export function AdminAutomationPanel({
                 className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
               />
               <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
-                Use a verified Resend domain address (or <span className="font-mono">onboarding@resend.dev</span> for testing to your Resend owner email).
+                Controlled by <span className="font-mono">RESEND_FROM_EMAIL</span> / <span className="font-mono">SMTP_FROM</span> when set in Render.
               </p>
             </div>
             <div>
-              <label className="block font-semibold mb-1">Reply-To Address</label>
+              <label className="block font-semibold mb-1">
+                Reply-To Address
+                {snapshot?.mailSettings.envManaged?.replyTo && (
+                  <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    · From Render Env
+                  </span>
+                )}
+              </label>
               <input
                 type="email"
                 value={replyTo}
@@ -1209,24 +1223,38 @@ export function AdminAutomationPanel({
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-semibold mb-1">Resend API Key</label>
+                <label className="block font-semibold mb-1">
+                  Resend API Key
+                  {snapshot?.mailSettings.envManaged?.resendApiKey && (
+                    <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      · From Render Env
+                    </span>
+                  )}
+                </label>
                 <input
                   type="password"
                   value={resendApiKey}
                   onChange={(e) => setResendApiKey(e.target.value)}
                   placeholder={
                     snapshot?.mailSettings.resendKeySource === 'env'
-                      ? 'Configured via server RESEND_API_KEY env'
+                      ? 'Active via Render RESEND_API_KEY env'
                       : 're_xxxxxxxxxxxxxxxxxxxxxxxx'
                   }
                   className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
                 />
                 <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
-                  Leave blank if <span className="font-mono">RESEND_API_KEY</span> is already set in Render/host environment variables.
+                  Uses Render&apos;s <span className="font-mono">RESEND_API_KEY</span> automatically when set.
                 </p>
               </div>
               <div>
-                <label className="block font-semibold mb-1">Admin Notification Inbox Email</label>
+                <label className="block font-semibold mb-1">
+                  Admin Notification Inbox Email
+                  {snapshot?.mailSettings.envManaged?.adminAlertEmail && (
+                    <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      · From Render Env
+                    </span>
+                  )}
+                </label>
                 <input
                   type="email"
                   value={adminAlertEmail}
@@ -1235,7 +1263,7 @@ export function AdminAutomationPanel({
                   className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
                 />
                 <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
-                  Receives transaction alerts (deposits, withdrawals, transfers, swaps, investments, ROI) and verified client signups.
+                  Uses Render&apos;s <span className="font-mono">ADMIN_ALERT_EMAIL</span> / <span className="font-mono">ADMIN_EMAIL</span> first; receives transaction and signup alerts.
                 </p>
               </div>
             </div>

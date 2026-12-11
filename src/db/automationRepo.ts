@@ -72,6 +72,14 @@ export interface PublicEmailDeliverySettings {
   emailWebhookUrl: string;
   hasEmailWebhookSecret: boolean;
   notifyAdminOnEvents: boolean;
+  envManaged?: {
+    resendApiKey: boolean;
+    fromEmail: boolean;
+    replyTo: boolean;
+    adminAlertEmail: boolean;
+    smtp: boolean;
+    emailWebhook: boolean;
+  };
 }
 
 export interface AutomationDeliveryLogRecord {
@@ -96,22 +104,90 @@ function nextAutoId(prefix: string): string {
   return `${prefix}-${Date.now()}-${rand}`;
 }
 
+function parseSenderEnvValue(raw: string): { name?: string; email?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const match = trimmed.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
+  if (match) {
+    return {
+      name: match[1]?.trim() || undefined,
+      email: match[2]?.trim() || undefined,
+    };
+  }
+  return { email: trimmed };
+}
+
+function readRenderMailEnv() {
+  const rawFrom = (
+    process.env.RESEND_FROM_EMAIL ||
+    process.env.RESEND_FROM ||
+    process.env.SMTP_FROM ||
+    process.env.FROM_EMAIL ||
+    ''
+  ).trim();
+  const parsedFrom = parseSenderEnvValue(rawFrom);
+  const fromName = (
+    process.env.RESEND_FROM_NAME ||
+    process.env.FROM_NAME ||
+    parsedFrom.name ||
+    ''
+  ).trim();
+  const fromEmail = (parsedFrom.email || '').trim();
+  const replyRaw = (process.env.RESEND_REPLY_TO || process.env.REPLY_TO || '').trim();
+  const replyTo = (parseSenderEnvValue(replyRaw).email || replyRaw || '').trim();
+  const smtpHost = (process.env.SMTP_HOST || '').trim();
+  const smtpPortRaw = (process.env.SMTP_PORT || '').trim();
+  const smtpPort = smtpPortRaw ? Number(smtpPortRaw) || 587 : 0;
+  const smtpSecureRaw = (process.env.SMTP_SECURE || '').trim();
+  const hasSmtpSecure = smtpSecureRaw !== '';
+  const smtpSecure = smtpSecureRaw.toLowerCase() === 'true';
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
+  const emailWebhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
+  const emailWebhookSecret = (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
+  const resendApiKey = (process.env.RESEND_API_KEY || process.env.RESEND_KEY || '').trim();
+  const adminAlertEmail = (
+    process.env.ADMIN_ALERT_EMAIL ||
+    process.env.ADMIN_EMAIL ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  return {
+    fromName,
+    fromEmail,
+    replyTo,
+    smtpHost,
+    smtpPort,
+    hasSmtpSecure,
+    smtpSecure,
+    smtpUser,
+    smtpPass,
+    emailWebhookUrl,
+    emailWebhookSecret,
+    resendApiKey,
+    adminAlertEmail,
+  };
+}
+
 function envDefaultSettings(): EmailDeliverySettingsRecord {
+  const env = readRenderMailEnv();
   return {
     id: 'default',
     mode: 'auto',
-    fromName: 'AssetCrest',
-    fromEmail: (process.env.RESEND_FROM_EMAIL || process.env.SMTP_FROM || 'info@assetcrestonline.com').trim(),
-    replyTo: (process.env.RESEND_REPLY_TO || 'info@assetcrestonline.com').trim(),
-    smtpHost: (process.env.SMTP_HOST || '').trim(),
-    smtpPort: Number(process.env.SMTP_PORT || 587) || 587,
-    smtpSecure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
-    smtpUser: (process.env.SMTP_USER || '').trim(),
-    smtpPass: (process.env.SMTP_PASS || '').trim(),
-    emailWebhookUrl: (process.env.EMAIL_WEBHOOK_URL || '').trim(),
-    emailWebhookSecret: (process.env.EMAIL_WEBHOOK_SECRET || '').trim(),
-    resendApiKey: (process.env.RESEND_API_KEY || '').trim(),
-    adminAlertEmail: (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
+    fromName: env.fromName || 'AssetCrest',
+    fromEmail: env.fromEmail || 'info@assetcrestonline.com',
+    replyTo: env.replyTo || env.fromEmail || 'info@assetcrestonline.com',
+    smtpHost: env.smtpHost,
+    smtpPort: env.smtpPort || 587,
+    smtpSecure: env.smtpSecure,
+    smtpUser: env.smtpUser,
+    smtpPass: env.smtpPass,
+    emailWebhookUrl: env.emailWebhookUrl,
+    emailWebhookSecret: env.emailWebhookSecret,
+    resendApiKey: env.resendApiKey,
+    adminAlertEmail: env.adminAlertEmail,
     notifyAdminOnEvents: true,
   };
 }
@@ -301,45 +377,52 @@ export async function ensureAutomationSchemaAndSeed(): Promise<void> {
       .limit(1);
 
     if (existingSettings.length === 0) {
-      const defaults = envDefaultSettings();
       await db
         .insert(emailDeliverySettings)
         .values({
           id: 'default',
-          mode: defaults.mode,
-          fromName: defaults.fromName,
-          fromEmail: defaults.fromEmail,
-          replyTo: defaults.replyTo,
-          smtpHost: defaults.smtpHost,
-          smtpPort: defaults.smtpPort,
-          smtpSecure: defaults.smtpSecure,
-          smtpUser: defaults.smtpUser,
-          smtpPass: defaults.smtpPass,
-          emailWebhookUrl: defaults.emailWebhookUrl,
-          emailWebhookSecret: defaults.emailWebhookSecret,
+          mode: 'auto',
+          fromName: 'AssetCrest',
+          fromEmail: 'info@assetcrestonline.com',
+          replyTo: 'info@assetcrestonline.com',
+          smtpHost: '',
+          smtpPort: 587,
+          smtpSecure: false,
+          smtpUser: '',
+          smtpPass: '',
+          emailWebhookUrl: '',
+          emailWebhookSecret: '',
           resendApiKey: '',
-          adminAlertEmail: defaults.adminAlertEmail,
-          notifyAdminOnEvents: defaults.notifyAdminOnEvents,
+          adminAlertEmail: '',
+          notifyAdminOnEvents: true,
         })
         .onConflictDoNothing();
     }
 
     const envPortalWebhookUrl = process.env.PORTAL_WEBHOOK_URL?.trim();
     if (envPortalWebhookUrl) {
+      const envPortalWebhookSecret = process.env.PORTAL_WEBHOOK_SECRET?.trim() || '';
       await db
         .insert(webhookEndpoints)
         .values({
           id: 'whk-env-default',
           name: 'Primary Portal Webhook (ENV)',
           url: envPortalWebhookUrl,
-          signingSecret: process.env.PORTAL_WEBHOOK_SECRET?.trim() || '',
+          signingSecret: envPortalWebhookSecret,
           subscribedEvents: ['*'],
           isActive: true,
           deliveryMode: 'event',
           customHeaders: {},
           createdAt: nowStamp(),
         })
-        .onConflictDoNothing();
+        .onConflictDoUpdate({
+          target: webhookEndpoints.id,
+          set: {
+            url: envPortalWebhookUrl,
+            signingSecret: envPortalWebhookSecret,
+            updatedAt: new Date(),
+          },
+        });
     }
   })().catch((err) => {
     automationSchemaPromise = null;
@@ -513,27 +596,44 @@ export async function updateEmailTemplateRecord(
   return next;
 }
 
-export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettingsRecord> {
-  await ensureAutomationSchemaAndSeed();
-  const env = envDefaultSettings();
-  const envFromOverride = (process.env.RESEND_FROM_EMAIL || process.env.SMTP_FROM || '').trim();
-  const envReplyOverride = (process.env.RESEND_REPLY_TO || '').trim();
+function mergeSettingsWithRenderEnv(
+  saved: Partial<EmailDeliverySettingsRecord>
+): EmailDeliverySettingsRecord {
+  const env = readRenderMailEnv();
+  const defaults = envDefaultSettings();
+  const dbFrom = (saved.fromEmail || '').trim();
+  const dbReply = (saved.replyTo || '').trim();
+  const effectiveFromEmail = env.fromEmail || dbFrom || defaults.fromEmail;
 
+  return {
+    id: 'default',
+    mode: (saved.mode === 'smtp' || saved.mode === 'webhook' ? saved.mode : 'auto') as MailDeliveryMode,
+    fromName: env.fromName || (saved.fromName || '').trim() || defaults.fromName,
+    fromEmail: effectiveFromEmail,
+    replyTo:
+      env.replyTo ||
+      (env.fromEmail && (!dbReply || dbReply === 'info@assetcrestonline.com') ? env.fromEmail : '') ||
+      dbReply ||
+      defaults.replyTo,
+    smtpHost: env.smtpHost || (saved.smtpHost || '').trim(),
+    smtpPort: env.smtpPort || Number(saved.smtpPort || 587),
+    smtpSecure: env.hasSmtpSecure ? env.smtpSecure : Boolean(saved.smtpSecure),
+    smtpUser: env.smtpUser || (saved.smtpUser || '').trim(),
+    smtpPass: env.smtpPass || (saved.smtpPass || '').trim(),
+    emailWebhookUrl: env.emailWebhookUrl || (saved.emailWebhookUrl || '').trim(),
+    emailWebhookSecret: env.emailWebhookSecret || (saved.emailWebhookSecret || '').trim(),
+    resendApiKey: env.resendApiKey || (saved.resendApiKey || '').trim(),
+    adminAlertEmail:
+      env.adminAlertEmail || (saved.adminAlertEmail || '').trim().toLowerCase(),
+    notifyAdminOnEvents:
+      typeof saved.notifyAdminOnEvents === 'boolean' ? saved.notifyAdminOnEvents : true,
+  };
+}
+
+async function getStoredOnlyEmailDeliverySettings(): Promise<Partial<EmailDeliverySettingsRecord>> {
+  await ensureAutomationSchemaAndSeed();
   if (!isDatabaseConfigured) {
-    const saved = memoryAutomationState.mailSettings;
-    return {
-      ...saved,
-      fromEmail:
-        saved.fromEmail && saved.fromEmail !== 'info@assetcrestonline.com'
-          ? saved.fromEmail
-          : envFromOverride || saved.fromEmail || env.fromEmail,
-      replyTo:
-        saved.replyTo && saved.replyTo !== 'info@assetcrestonline.com'
-          ? saved.replyTo
-          : envReplyOverride || saved.replyTo || env.replyTo,
-      resendApiKey: env.resendApiKey || saved.resendApiKey || '',
-      adminAlertEmail: saved.adminAlertEmail || env.adminAlertEmail || '',
-    };
+    return { ...memoryAutomationState.mailSettings };
   }
   const rows = await db
     .select()
@@ -541,48 +641,54 @@ export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettin
     .where(eq(emailDeliverySettings.id, 'default'))
     .limit(1);
   const r = rows[0];
-  if (!r) return env;
-  const dbFrom = (r.fromEmail || '').trim();
-  const dbReply = (r.replyTo || '').trim();
+  if (!r) return {};
   return {
     id: r.id,
     mode: (r.mode === 'smtp' || r.mode === 'webhook' ? r.mode : 'auto') as MailDeliveryMode,
-    fromName: r.fromName || env.fromName,
-    fromEmail:
-      dbFrom && dbFrom !== 'info@assetcrestonline.com'
-        ? dbFrom
-        : envFromOverride || dbFrom || env.fromEmail,
-    replyTo:
-      dbReply && dbReply !== 'info@assetcrestonline.com'
-        ? dbReply
-        : envReplyOverride || dbReply || env.replyTo,
-    smtpHost: r.smtpHost || env.smtpHost,
-    smtpPort: Number(r.smtpPort || env.smtpPort || 587),
+    fromName: r.fromName,
+    fromEmail: r.fromEmail,
+    replyTo: r.replyTo,
+    smtpHost: r.smtpHost,
+    smtpPort: Number(r.smtpPort || 587),
     smtpSecure: Boolean(r.smtpSecure),
-    smtpUser: r.smtpUser || env.smtpUser,
-    smtpPass: r.smtpPass || env.smtpPass,
-    emailWebhookUrl: r.emailWebhookUrl || env.emailWebhookUrl,
-    emailWebhookSecret: r.emailWebhookSecret || env.emailWebhookSecret,
-    resendApiKey: env.resendApiKey || (r.resendApiKey || '').trim(),
-    adminAlertEmail: (r.adminAlertEmail || '').trim().toLowerCase() || env.adminAlertEmail,
+    smtpUser: r.smtpUser,
+    smtpPass: r.smtpPass,
+    emailWebhookUrl: r.emailWebhookUrl,
+    emailWebhookSecret: r.emailWebhookSecret,
+    resendApiKey: r.resendApiKey,
+    adminAlertEmail: r.adminAlertEmail,
     notifyAdminOnEvents: Boolean(r.notifyAdminOnEvents),
   };
 }
 
+export async function getRawEmailDeliverySettings(): Promise<EmailDeliverySettingsRecord> {
+  const stored = await getStoredOnlyEmailDeliverySettings();
+  return mergeSettingsWithRenderEnv(stored);
+}
+
 export async function getPublicEmailDeliverySettings(): Promise<PublicEmailDeliverySettings> {
-  const s = await getRawEmailDeliverySettings();
-  const envKey = Boolean(process.env.RESEND_API_KEY?.trim());
-  const settingsKey = Boolean(s.resendApiKey?.trim());
-  const smtpResendKey = Boolean(
-    s.smtpHost.toLowerCase().includes('resend') && s.smtpPass.trim().startsWith('re_')
+  const [stored, s] = await Promise.all([
+    getStoredOnlyEmailDeliverySettings(),
+    getRawEmailDeliverySettings(),
+  ]);
+  const env = readRenderMailEnv();
+  const envKey = Boolean(env.resendApiKey);
+  const envSmtpResendKey = Boolean(
+    env.smtpHost.toLowerCase().includes('resend') && env.smtpPass.startsWith('re_')
   );
-  const resendKeySource: PublicEmailDeliverySettings['resendKeySource'] = envKey
-    ? 'env'
-    : settingsKey
-    ? 'settings'
-    : smtpResendKey
-    ? 'smtp_resend'
-    : 'none';
+  const settingsKey = Boolean(stored.resendApiKey?.trim());
+  const smtpResendKey = Boolean(
+    (stored.smtpHost || '').toLowerCase().includes('resend') &&
+      (stored.smtpPass || '').trim().startsWith('re_')
+  );
+  const resendKeySource: PublicEmailDeliverySettings['resendKeySource'] =
+    envKey || envSmtpResendKey
+      ? 'env'
+      : settingsKey
+      ? 'settings'
+      : smtpResendKey
+      ? 'smtp_resend'
+      : 'none';
 
   return {
     mode: s.mode,
@@ -600,6 +706,14 @@ export async function getPublicEmailDeliverySettings(): Promise<PublicEmailDeliv
     emailWebhookUrl: s.emailWebhookUrl,
     hasEmailWebhookSecret: Boolean(s.emailWebhookSecret),
     notifyAdminOnEvents: s.notifyAdminOnEvents,
+    envManaged: {
+      resendApiKey: envKey || envSmtpResendKey,
+      fromEmail: Boolean(env.fromEmail),
+      replyTo: Boolean(env.replyTo),
+      adminAlertEmail: Boolean(env.adminAlertEmail),
+      smtp: Boolean(env.smtpHost || env.smtpUser || env.smtpPass),
+      emailWebhook: Boolean(env.emailWebhookUrl || env.emailWebhookSecret),
+    },
   };
 }
 
@@ -619,55 +733,60 @@ export async function updateEmailDeliverySettings(patch: {
   adminAlertEmail?: string;
   notifyAdminOnEvents?: boolean;
 }): Promise<PublicEmailDeliverySettings> {
-  const current = await getRawEmailDeliverySettings();
+  const current = await getStoredOnlyEmailDeliverySettings();
   const next: EmailDeliverySettingsRecord = {
     id: 'default',
     mode:
       patch.mode === 'smtp' || patch.mode === 'webhook' || patch.mode === 'auto'
         ? patch.mode
-        : current.mode,
-    fromName: patch.fromName?.trim().slice(0, 120) || current.fromName,
-    fromEmail: patch.fromEmail !== undefined && patch.fromEmail.trim()
-      ? patch.fromEmail.trim().slice(0, 160)
-      : current.fromEmail,
-    replyTo: patch.replyTo !== undefined && patch.replyTo.trim()
-      ? patch.replyTo.trim().slice(0, 160)
-      : current.replyTo,
-    smtpHost: patch.smtpHost !== undefined ? patch.smtpHost.trim().slice(0, 200) : current.smtpHost,
+        : current.mode || 'auto',
+    fromName: patch.fromName?.trim().slice(0, 120) || current.fromName || 'AssetCrest',
+    fromEmail:
+      patch.fromEmail !== undefined && patch.fromEmail.trim()
+        ? patch.fromEmail.trim().slice(0, 160)
+        : current.fromEmail || 'info@assetcrestonline.com',
+    replyTo:
+      patch.replyTo !== undefined && patch.replyTo.trim()
+        ? patch.replyTo.trim().slice(0, 160)
+        : current.replyTo || 'info@assetcrestonline.com',
+    smtpHost:
+      patch.smtpHost !== undefined ? patch.smtpHost.trim().slice(0, 200) : current.smtpHost || '',
     smtpPort:
       patch.smtpPort !== undefined && Number.isFinite(Number(patch.smtpPort))
         ? Math.max(1, Math.min(65535, Math.floor(Number(patch.smtpPort))))
-        : current.smtpPort,
-    smtpSecure: typeof patch.smtpSecure === 'boolean' ? patch.smtpSecure : current.smtpSecure,
-    smtpUser: patch.smtpUser !== undefined ? patch.smtpUser.trim().slice(0, 200) : current.smtpUser,
+        : current.smtpPort || 587,
+    smtpSecure:
+      typeof patch.smtpSecure === 'boolean' ? patch.smtpSecure : Boolean(current.smtpSecure),
+    smtpUser:
+      patch.smtpUser !== undefined ? patch.smtpUser.trim().slice(0, 200) : current.smtpUser || '',
     smtpPass:
       patch.smtpPass !== undefined && patch.smtpPass !== '' && patch.smtpPass !== '********'
         ? patch.smtpPass.slice(0, 500)
-        : current.smtpPass,
+        : current.smtpPass || '',
     emailWebhookUrl:
       patch.emailWebhookUrl !== undefined
         ? patch.emailWebhookUrl.trim().slice(0, 500)
-        : current.emailWebhookUrl,
+        : current.emailWebhookUrl || '',
     emailWebhookSecret:
       patch.emailWebhookSecret !== undefined &&
       patch.emailWebhookSecret !== '' &&
       patch.emailWebhookSecret !== '********'
         ? patch.emailWebhookSecret.slice(0, 500)
-        : current.emailWebhookSecret,
+        : current.emailWebhookSecret || '',
     resendApiKey:
       patch.resendApiKey !== undefined &&
       patch.resendApiKey !== '' &&
       patch.resendApiKey !== '********'
         ? patch.resendApiKey.trim().slice(0, 500)
-        : current.resendApiKey,
+        : current.resendApiKey || '',
     adminAlertEmail:
       patch.adminAlertEmail !== undefined
         ? patch.adminAlertEmail.trim().toLowerCase().slice(0, 160)
-        : current.adminAlertEmail,
+        : current.adminAlertEmail || '',
     notifyAdminOnEvents:
       typeof patch.notifyAdminOnEvents === 'boolean'
         ? patch.notifyAdminOnEvents
-        : current.notifyAdminOnEvents,
+        : current.notifyAdminOnEvents ?? true,
   };
 
   if (!isDatabaseConfigured) {

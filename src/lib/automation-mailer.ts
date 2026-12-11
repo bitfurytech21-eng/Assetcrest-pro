@@ -164,14 +164,60 @@ export function signWebhookPayload(secret: string, timestampSec: string, rawBody
 }
 
 function resolveResendApiKey(settings: EmailDeliverySettingsRecord): string {
-  const envKey = process.env.RESEND_API_KEY?.trim();
+  const envKey = (process.env.RESEND_API_KEY || process.env.RESEND_KEY || '').trim();
   if (envKey) return envKey;
+  if (
+    process.env.SMTP_HOST?.toLowerCase().includes('resend') &&
+    process.env.SMTP_PASS?.trim().startsWith('re_')
+  ) {
+    return process.env.SMTP_PASS.trim();
+  }
   const savedKey = settings.resendApiKey?.trim();
   if (savedKey) return savedKey;
   if (settings.smtpHost.toLowerCase().includes('resend') && settings.smtpPass.trim().startsWith('re_')) {
     return settings.smtpPass.trim();
   }
   return '';
+}
+
+function parseFormattedSender(raw: string): { name?: string; email: string } {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
+  if (match) {
+    return {
+      name: match[1]?.trim() || undefined,
+      email: match[2].trim(),
+    };
+  }
+  return { email: trimmed };
+}
+
+function resolveSenderIdentity(settings: EmailDeliverySettingsRecord): {
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+} {
+  const envFromRaw = (
+    process.env.RESEND_FROM_EMAIL ||
+    process.env.RESEND_FROM ||
+    process.env.SMTP_FROM ||
+    process.env.FROM_EMAIL ||
+    ''
+  ).trim();
+  const rawFrom = envFromRaw || (settings.fromEmail || '').trim();
+  const parsedFrom = parseFormattedSender(rawFrom);
+  const envFromName = (process.env.RESEND_FROM_NAME || process.env.FROM_NAME || '').trim();
+  const fromName = envFromName || parsedFrom.name || settings.fromName?.trim() || 'AssetCrest';
+  const fromEmail = parsedFrom.email;
+
+  const envReplyRaw = (process.env.RESEND_REPLY_TO || process.env.REPLY_TO || '').trim();
+  const parsedReply = parseFormattedSender(envReplyRaw || settings.replyTo?.trim() || fromEmail);
+
+  return {
+    fromName,
+    fromEmail,
+    replyTo: parsedReply.email || fromEmail,
+  };
 }
 
 async function deliverViaResend(
@@ -184,9 +230,8 @@ async function deliverViaResend(
   const apiKey = resolveResendApiKey(settings);
   if (!apiKey) return { ok: false, error: 'RESEND_API_KEY is not configured' };
 
-  const fromEmail = settings.fromEmail?.trim() || process.env.RESEND_FROM_EMAIL?.trim() || '';
-  const fromName = settings.fromName || 'AssetCrest';
-  if (!fromEmail || !fromEmail.includes('@')) {
+  const sender = resolveSenderIdentity(settings);
+  if (!sender.fromEmail || !sender.fromEmail.includes('@')) {
     return { ok: false, error: 'A verified From Email sender address is required for Resend' };
   }
 
@@ -199,12 +244,12 @@ async function deliverViaResend(
         'Idempotency-Key': crypto.randomUUID(),
       },
       body: JSON.stringify({
-        from: `${fromName} <${fromEmail}>`,
+        from: `${sender.fromName} <${sender.fromEmail}>`,
         to: [toEmail],
         subject,
         html,
         text,
-        reply_to: settings.replyTo || fromEmail,
+        reply_to: sender.replyTo || sender.fromEmail,
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -237,6 +282,7 @@ async function deliverViaSmtp(
     return { ok: false, error: 'SMTP host/credentials not configured' };
   }
 
+  const sender = resolveSenderIdentity(settings);
   const transporter = nodemailer.createTransport({
     host: settings.smtpHost,
     port: settings.smtpPort || 587,
@@ -250,8 +296,8 @@ async function deliverViaSmtp(
   });
 
   await transporter.sendMail({
-    from: `"${settings.fromName}" <${settings.fromEmail}>`,
-    replyTo: settings.replyTo || settings.fromEmail,
+    from: `"${sender.fromName}" <${sender.fromEmail}>`,
+    replyTo: sender.replyTo || sender.fromEmail,
     to: toEmail,
     subject,
     html,
@@ -553,6 +599,7 @@ export async function dispatchPortalAutomation(params: {
       result.primaryError = primaryLog.errorMessage;
 
       const resolvedAdminInbox =
+        (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase() ||
         settings.adminAlertEmail?.trim() ||
         params.adminCopyEmail?.trim() ||
         '';

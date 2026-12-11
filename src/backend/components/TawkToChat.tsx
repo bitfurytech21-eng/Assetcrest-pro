@@ -8,6 +8,29 @@ export default function TawkToChat() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
+    const w = window as unknown as {
+      Tawk_API?: Record<string, unknown>;
+      Tawk_LoadStart?: Date;
+      __assetcrestTawkLoggerPatched?: boolean;
+    };
+
+    // Tawk.to's third-party widget logs routine transport reconnect telemetry via
+    // `console.error("[Tawk/Logger]: Error report sent", true)`. Demote those
+    // provider telemetry pings to debug so they do not surface as application errors.
+    if (!w.__assetcrestTawkLoggerPatched && typeof console !== 'undefined' && typeof console.error === 'function') {
+      w.__assetcrestTawkLoggerPatched = true;
+      const originalConsoleError = console.error.bind(console);
+      console.error = (...args: unknown[]) => {
+        if (typeof args[0] === 'string' && args[0].startsWith('[Tawk/Logger]:')) {
+          if (typeof console.debug === 'function') {
+            console.debug(...args);
+          }
+          return;
+        }
+        originalConsoleError(...args);
+      };
+    }
+
     // Public embed IDs supplied for the official AssetCrest Tawk.to property.
     // Environment variables may override these defaults for staging or a replacement widget.
     const propertyId = (import.meta.env.VITE_TAWK_PROPERTY_ID || '6b08ea3c7b5efd3cb09191e5').trim();
@@ -15,10 +38,6 @@ export default function TawkToChat() {
 
     if (!propertyId || !widgetId) return;
 
-    const w = window as unknown as {
-      Tawk_API?: Record<string, unknown>;
-      Tawk_LoadStart?: Date;
-    };
     w.Tawk_API = w.Tawk_API || {};
     w.Tawk_LoadStart = w.Tawk_LoadStart || new Date();
 
@@ -30,7 +49,7 @@ export default function TawkToChat() {
     script.async = true;
     script.src = `https://embed.tawk.to/${encodeURIComponent(propertyId)}/${encodeURIComponent(widgetId)}`;
     script.charset = 'UTF-8';
-    script.crossOrigin = 'anonymous';
+    script.setAttribute('crossorigin', '*');
     script.onerror = () => {
       script.remove();
     };

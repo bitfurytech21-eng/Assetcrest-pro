@@ -173,6 +173,7 @@ function getRequestOrigin(req: express.Request): string {
 }
 
 const app = express();
+app.set("trust proxy", 1);
 const isProduction = process.env.NODE_ENV === "production";
 const PORT = isProduction
   ? Number(process.env.PORT) || 3000

@@ -70,6 +70,17 @@ const SAMPLE_PREVIEW_VALUES: Record<string, string> = {
   subject: 'Account Settlement Inquiry',
   message: 'Please confirm settlement receipt for my recent wire.',
   planCount: '2',
+  reason: 'Destination wallet network does not match selected ERC20 chain',
+  toName: 'Jordan Taylor',
+  toRefCode: 'AC9920',
+  fromSymbol: 'USD',
+  toSymbol: 'BTC',
+  fromAmount: '2,500.00',
+  toAmount: '0.028145',
+  accountType: 'Joint',
+  newStatus: 'Active',
+  totalProfit: '1,840.00',
+  bonus: '250.00',
   dashboardUrl: (typeof window !== 'undefined' ? window.location.origin : '') + '/app/dashboard',
   resetUrl: (typeof window !== 'undefined' ? window.location.origin : '') + '/app/forgot-password',
   timestamp: new Date().toISOString().slice(0, 19).replace('T', ' ') + ' UTC',
@@ -107,6 +118,7 @@ export function AdminAutomationPanel({
   const [savingTpl, setSavingTpl] = useState(false);
   const [sendingTestEmail, setSendingTestEmail] = useState(false);
   const [testingAllTemplates, setTestingAllTemplates] = useState(false);
+  const [confirmTestAllOpen, setConfirmTestAllOpen] = useState(false);
 
   // Webhooks state
   const [editingHookId, setEditingHookId] = useState<string | null>(null);
@@ -271,7 +283,7 @@ export function AdminAutomationPanel({
     }
   };
 
-  const handleTestAllTemplates = async () => {
+  const requestTestAllTemplates = () => {
     if (!snapshot || !testEmailTarget.trim()) {
       onNotify('Enter a test recipient email address first.', 'error');
       return;
@@ -281,10 +293,14 @@ export function AdminAutomationPanel({
       onNotify('There are no enabled email templates to test.', 'error');
       return;
     }
-    const confirmed = window.confirm(
-      `Send ${enabledTemplates.length} real test emails to ${testEmailTarget.trim()}? Each enabled template will generate one email.`
-    );
-    if (!confirmed) return;
+    setConfirmTestAllOpen(true);
+  };
+
+  const executeTestAllTemplates = async () => {
+    if (!snapshot || !testEmailTarget.trim()) return;
+    const enabledTemplates = snapshot.templates.filter((tpl) => tpl.enabled);
+    if (enabledTemplates.length === 0) return;
+    setConfirmTestAllOpen(false);
     setTestingAllTemplates(true);
     let sent = 0;
     let failed = 0;
@@ -494,7 +510,7 @@ export function AdminAutomationPanel({
           </p>
           <p className="text-lg font-bold font-mono mt-1">
             {snapshot?.templates.filter((t) => t.enabled).length ?? 0} /{' '}
-            {snapshot?.templates.length ?? 16} Active
+            {snapshot?.templates.length ?? 23} Active
           </p>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md p-4">
@@ -528,7 +544,11 @@ export function AdminAutomationPanel({
       {/* Sub-Tabs */}
       <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
         {[
-          { id: 'templates' as const, label: 'Email Templates (16)', icon: Mail },
+          {
+            id: 'templates' as const,
+            label: `Email Templates (${snapshot?.templates.length ?? 23})`,
+            icon: Mail,
+          },
           { id: 'webhooks' as const, label: 'Webhooks & Signing', icon: Webhook },
           { id: 'smtp' as const, label: 'SMTP & Relay Config', icon: Server },
           { id: 'logs' as const, label: 'Delivery Logs', icon: Activity },
@@ -783,7 +803,7 @@ export function AdminAutomationPanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleTestAllTemplates()}
+                      onClick={requestTestAllTemplates}
                       disabled={testingAllTemplates || sendingTestEmail || !snapshot?.templates.some((tpl) => tpl.enabled)}
                       className="px-3 py-1.5 rounded border border-[#23446c] text-[#23446c] dark:text-sky-300 dark:border-sky-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
@@ -1333,6 +1353,46 @@ export function AdminAutomationPanel({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {confirmTestAllOpen && snapshot && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-test-all-title"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+            <div>
+              <h3 id="confirm-test-all-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                Confirm Bulk Test Email Dispatch
+              </h3>
+              <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Are you sure you want to send{' '}
+                <strong className="font-mono">
+                  {snapshot.templates.filter((t) => t.enabled).length}
+                </strong>{' '}
+                test emails to <strong className="font-mono">{testEmailTarget.trim()}</strong>? Each enabled template will generate one email.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setConfirmTestAllOpen(false)}
+                className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void executeTestAllTemplates()}
+                className="px-4 py-2 rounded bg-[#23446c] hover:bg-[#1c3657] text-white font-semibold cursor-pointer"
+              >
+                Yes, Send Test Emails
+              </button>
+            </div>
           </div>
         </div>
       )}

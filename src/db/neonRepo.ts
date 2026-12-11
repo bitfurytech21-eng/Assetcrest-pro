@@ -6,6 +6,7 @@ import {
   investments,
   locationLogs,
   passwordResets,
+  platformSettings,
   tickets,
   transactions,
   transferRequests,
@@ -141,6 +142,28 @@ export interface TransferDirectoryEntry {
   accountType: 'Individual' | 'Joint';
 }
 
+export interface RepoPlatformSettings {
+  platformName: string;
+  welcomeQuote: string;
+  referralBonusPct: number;
+  autoRoiGlobalEnabled: boolean;
+  allowNewRegistrations: boolean;
+  transferEnabled: boolean;
+  maintenanceNotice: string;
+  updatedAt: string;
+}
+
+const DEFAULT_PLATFORM_SETTINGS: RepoPlatformSettings = {
+  platformName: 'AssetCrest',
+  welcomeQuote: 'Discipline is the bridge between goals and accomplishment.',
+  referralBonusPct: 5,
+  autoRoiGlobalEnabled: true,
+  allowNewRegistrations: true,
+  transferEnabled: true,
+  maintenanceNotice: '',
+  updatedAt: '2026-01-01 00:00',
+};
+
 export const BOOTSTRAPPED_ADMIN_EMAIL =
   (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 
@@ -194,6 +217,7 @@ const memoryState: {
   cryptoWallets: RepoCryptoWallet[];
   transferRequests: RepoTransferRequest[];
   passwordResets: MemoryResetRow[];
+  platformSettings: RepoPlatformSettings;
 } = {
   initialized: false,
   users: [],
@@ -204,6 +228,7 @@ const memoryState: {
   cryptoWallets: [],
   transferRequests: [],
   passwordResets: [],
+  platformSettings: { ...DEFAULT_PLATFORM_SETTINGS },
 };
 
 function ensureMemorySeeded() {
@@ -356,7 +381,34 @@ export async function ensureNeonSchemaAndSeed(): Promise<void> {
         used BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS platform_settings (
+        id TEXT PRIMARY KEY,
+        platform_name TEXT NOT NULL DEFAULT 'AssetCrest',
+        welcome_quote TEXT NOT NULL DEFAULT 'Discipline is the bridge between goals and accomplishment.',
+        referral_bonus_pct NUMERIC(10,2) NOT NULL DEFAULT 5,
+        auto_roi_global_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_new_registrations BOOLEAN NOT NULL DEFAULT TRUE,
+        transfer_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        maintenance_notice TEXT NOT NULL DEFAULT '',
+        updated_at_text TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
     `);
+
+    await db
+      .insert(platformSettings)
+      .values({
+        id: 'default',
+        platformName: DEFAULT_PLATFORM_SETTINGS.platformName,
+        welcomeQuote: DEFAULT_PLATFORM_SETTINGS.welcomeQuote,
+        referralBonusPct: DEFAULT_PLATFORM_SETTINGS.referralBonusPct,
+        autoRoiGlobalEnabled: DEFAULT_PLATFORM_SETTINGS.autoRoiGlobalEnabled,
+        allowNewRegistrations: DEFAULT_PLATFORM_SETTINGS.allowNewRegistrations,
+        transferEnabled: DEFAULT_PLATFORM_SETTINGS.transferEnabled,
+        maintenanceNotice: DEFAULT_PLATFORM_SETTINGS.maintenanceNotice,
+        updatedAtText: formatStamp(),
+      })
+      .onConflictDoNothing();
 
     // One-time in-place conversion from floating-point money columns to exact cents.
     // Existing values are rounded to the platform's two-decimal currency precision.
@@ -966,8 +1018,114 @@ export async function completePasswordResetInNeon(params: {
   return mapDbUser(updatedUsers[0]);
 }
 
+export async function getPlatformSettingsInNeon(): Promise<RepoPlatformSettings> {
+  await ensureNeonSchemaAndSeed();
+  if (!isDatabaseConfigured) {
+    return { ...memoryState.platformSettings };
+  }
+  const rows = await db
+    .select()
+    .from(platformSettings)
+    .where(eq(platformSettings.id, 'default'))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return { ...DEFAULT_PLATFORM_SETTINGS };
+  return {
+    platformName: row.platformName || DEFAULT_PLATFORM_SETTINGS.platformName,
+    welcomeQuote: row.welcomeQuote || DEFAULT_PLATFORM_SETTINGS.welcomeQuote,
+    referralBonusPct: Number(row.referralBonusPct ?? DEFAULT_PLATFORM_SETTINGS.referralBonusPct),
+    autoRoiGlobalEnabled: Boolean(row.autoRoiGlobalEnabled),
+    allowNewRegistrations: Boolean(row.allowNewRegistrations),
+    transferEnabled: Boolean(row.transferEnabled),
+    maintenanceNotice: row.maintenanceNotice || '',
+    updatedAt: row.updatedAtText || formatStamp(),
+  };
+}
+
+export async function updatePlatformSettingsInNeon(
+  patch: Partial<RepoPlatformSettings>
+): Promise<RepoPlatformSettings> {
+  const current = await getPlatformSettingsInNeon();
+  const next: RepoPlatformSettings = {
+    platformName:
+      patch.platformName !== undefined && patch.platformName.trim()
+        ? patch.platformName.trim().slice(0, 120)
+        : current.platformName,
+    welcomeQuote:
+      patch.welcomeQuote !== undefined
+        ? patch.welcomeQuote.trim().slice(0, 400)
+        : current.welcomeQuote,
+    referralBonusPct:
+      patch.referralBonusPct !== undefined && Number.isFinite(Number(patch.referralBonusPct))
+        ? Math.max(0, Math.min(50, Number(Number(patch.referralBonusPct).toFixed(2))))
+        : current.referralBonusPct,
+    autoRoiGlobalEnabled:
+      typeof patch.autoRoiGlobalEnabled === 'boolean'
+        ? patch.autoRoiGlobalEnabled
+        : current.autoRoiGlobalEnabled,
+    allowNewRegistrations:
+      typeof patch.allowNewRegistrations === 'boolean'
+        ? patch.allowNewRegistrations
+        : current.allowNewRegistrations,
+    transferEnabled:
+      typeof patch.transferEnabled === 'boolean' ? patch.transferEnabled : current.transferEnabled,
+    maintenanceNotice:
+      patch.maintenanceNotice !== undefined
+        ? patch.maintenanceNotice.trim().slice(0, 400)
+        : current.maintenanceNotice,
+    updatedAt: formatStamp(),
+  };
+
+  if (!isDatabaseConfigured) {
+    memoryState.platformSettings = next;
+    return { ...next };
+  }
+
+  await db
+    .insert(platformSettings)
+    .values({
+      id: 'default',
+      platformName: next.platformName,
+      welcomeQuote: next.welcomeQuote,
+      referralBonusPct: next.referralBonusPct,
+      autoRoiGlobalEnabled: next.autoRoiGlobalEnabled,
+      allowNewRegistrations: next.allowNewRegistrations,
+      transferEnabled: next.transferEnabled,
+      maintenanceNotice: next.maintenanceNotice,
+      updatedAtText: next.updatedAt,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: platformSettings.id,
+      set: {
+        platformName: next.platformName,
+        welcomeQuote: next.welcomeQuote,
+        referralBonusPct: next.referralBonusPct,
+        autoRoiGlobalEnabled: next.autoRoiGlobalEnabled,
+        allowNewRegistrations: next.allowNewRegistrations,
+        transferEnabled: next.transferEnabled,
+        maintenanceNotice: next.maintenanceNotice,
+        updatedAtText: next.updatedAt,
+        updatedAt: new Date(),
+      },
+    });
+
+  return { ...next };
+}
+
 export async function getSyncedStateForUser(userId: string, isAdmin: boolean) {
   await ensureNeonSchemaAndSeed();
+
+  // Settle any naturally matured/24h-due ROI cycles authoritatively before reading balances
+  await settleDueRoiAuthoritativeInNeon({
+    requesterId: userId,
+    isAdmin,
+    onlyUserId: isAdmin ? undefined : userId,
+  }).catch((err) => {
+    console.error('[AssetCrest ROI] Auto-settlement pass error:', err);
+  });
+
+  const currentPlatformSettings = await getPlatformSettingsInNeon();
 
   if (!isDatabaseConfigured) {
     const ownUser = memoryState.users.find((u) => u.id === userId) || null;
@@ -1009,6 +1167,7 @@ export async function getSyncedStateForUser(userId: string, isAdmin: boolean) {
       cryptoWallets: [...memoryState.cryptoWallets].sort((a, b) =>
         a.cryptocurrency.localeCompare(b.cryptocurrency)
       ),
+      platformSettings: currentPlatformSettings,
       isAdmin,
     };
   }
@@ -1154,6 +1313,7 @@ export async function getSyncedStateForUser(userId: string, isAdmin: boolean) {
         assignedUserIds: Array.isArray(w.assignedUserIds) ? w.assignedUserIds : [],
       }))
       .sort((a, b) => a.cryptocurrency.localeCompare(b.cryptocurrency)),
+    platformSettings: currentPlatformSettings,
     isAdmin,
   };
 }
@@ -1317,6 +1477,10 @@ export async function sendTransferInNeon(params: {
   note?: string;
 }): Promise<string> {
   await ensureNeonSchemaAndSeed();
+  const currentSettings = await getPlatformSettingsInNeon();
+  if (!currentSettings.transferEnabled) {
+    throw new Error('User-to-user fund transfers are currently disabled by Platform Administration.');
+  }
   const amt = Number(params.amount.toFixed(2));
   if (amt <= 0) throw new Error('Transfer amount must be positive.');
   const transferId = nextNeonId('REQ');
@@ -1953,16 +2117,45 @@ export async function approveDepositInNeon(txId: string): Promise<void> {
   });
 }
 
-export async function declineDepositInNeon(txId: string): Promise<void> {
+function appendRejectionReasonToNote(existingNote: string | null | undefined, reason?: string): string | null {
+  const cleanReason = reason?.trim().slice(0, 220) || '';
+  const base = (existingNote || '').trim();
+  if (!cleanReason) {
+    return base || null;
+  }
+  const tag = `Rejection Reason: ${cleanReason}`;
+  if (!base) return tag.slice(0, 280);
+  if (base.includes('Rejection Reason:')) {
+    return `${base.replace(/\|\s*Rejection Reason:.*$/i, '').trim()} | ${tag}`.slice(0, 280);
+  }
+  return `${base} | ${tag}`.slice(0, 280);
+}
+
+export async function declineDepositInNeon(txId: string, reason?: string): Promise<void> {
   await ensureNeonSchemaAndSeed();
   if (!isDatabaseConfigured) {
     const tx = memoryState.transactions.find((t) => t.id === txId);
-    if (tx?.type === 'Deposit' && tx.status === 'Pending') tx.status = 'Cancelled';
+    if (tx?.type === 'Deposit' && tx.status === 'Pending') {
+      tx.status = 'Cancelled';
+      const nextNote = appendRejectionReasonToNote(tx.note, reason);
+      if (nextNote) tx.note = nextNote;
+    }
     return;
   }
-  await db.update(transactions)
-    .set({ status: 'Cancelled' })
-    .where(and(eq(transactions.id, txId), eq(transactions.type, 'Deposit'), eq(transactions.status, 'Pending')));
+  await db.transaction(async (trx) => {
+    const existingRows = await trx
+      .select({ id: transactions.id, note: transactions.note })
+      .from(transactions)
+      .where(and(eq(transactions.id, txId), eq(transactions.type, 'Deposit'), eq(transactions.status, 'Pending')))
+      .limit(1);
+    const existing = existingRows[0];
+    if (!existing) return;
+    const nextNote = appendRejectionReasonToNote(existing.note, reason);
+    await trx
+      .update(transactions)
+      .set({ status: 'Cancelled', note: nextNote })
+      .where(and(eq(transactions.id, txId), eq(transactions.type, 'Deposit'), eq(transactions.status, 'Pending')));
+  });
 }
 
 export async function approveWithdrawalInNeon(txId: string): Promise<void> {
@@ -1977,7 +2170,7 @@ export async function approveWithdrawalInNeon(txId: string): Promise<void> {
     .where(and(eq(transactions.id, txId), eq(transactions.type, 'Withdrawal'), eq(transactions.status, 'Pending')));
 }
 
-export async function declineWithdrawalInNeon(txId: string): Promise<void> {
+export async function declineWithdrawalInNeon(txId: string, reason?: string): Promise<void> {
   await ensureNeonSchemaAndSeed();
 
   if (!isDatabaseConfigured) {
@@ -1986,14 +2179,25 @@ export async function declineWithdrawalInNeon(txId: string): Promise<void> {
     const owner = memoryState.users.find((u) => u.id === tx.userId);
     if (!owner) return;
     tx.status = 'Cancelled';
+    const nextNote = appendRejectionReasonToNote(tx.note, reason);
+    if (nextNote) tx.note = nextNote;
     owner.accountBalance = Number((owner.accountBalance + tx.amount).toFixed(2));
     return;
   }
 
   await db.transaction(async (trx) => {
+    const existingRows = await trx
+      .select({ id: transactions.id, note: transactions.note })
+      .from(transactions)
+      .where(and(eq(transactions.id, txId), eq(transactions.type, 'Withdrawal'), eq(transactions.status, 'Pending')))
+      .limit(1);
+    const existing = existingRows[0];
+    if (!existing) return;
+    const nextNote = appendRejectionReasonToNote(existing.note, reason);
+
     const cancelledRows = await trx
       .update(transactions)
-      .set({ status: 'Cancelled' })
+      .set({ status: 'Cancelled', note: nextNote })
       .where(and(
         eq(transactions.id, txId),
         eq(transactions.type, 'Withdrawal'),
@@ -2013,79 +2217,320 @@ export async function declineWithdrawalInNeon(txId: string): Promise<void> {
   });
 }
 
-function yieldPayoutTransactionId(inv: RepoInvestment): string {
-  const cycleKey = `${inv.payoutCyclesCompleted ?? 0}:${inv.lastAccrualMs ?? inv.startedAtMs ?? inv.startedAt}`;
-  const digest = crypto.createHash('sha256').update(`${inv.id}:${cycleKey}`).digest('hex');
-  return `YLD-${digest}`;
+const ROI_CYCLE_MS = 24 * 60 * 60 * 1000;
+
+function parseRoiDailyRatePct(dailyRate: string): number {
+  const num = parseFloat(String(dailyRate || '0').replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
-export async function distributeYieldsInNeon(
-  payouts: { inv: RepoInvestment; yieldAmt: number }[]
-): Promise<number> {
-  await ensureNeonSchemaAndSeed();
-  if (payouts.length === 0) return 0;
-  const stamp = formatStamp();
+function parseRoiStampToMs(stamp: string): number {
+  if (!stamp) return Date.now();
+  const normalized = stamp.includes('T') ? stamp : stamp.replace(' ', 'T');
+  const parsed = Date.parse(normalized.endsWith('Z') ? normalized : `${normalized}Z`);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
 
-  if (!isDatabaseConfigured) {
-    let creditedCount = 0;
-    for (const item of payouts) {
-      const payoutId = yieldPayoutTransactionId(item.inv);
-      if (memoryState.transactions.some((t) => t.id === payoutId)) continue;
-      const owner = memoryState.users.find((u) => u.id === item.inv.userId);
-      if (!owner) continue;
-      const amt = Number(item.yieldAmt.toFixed(2));
-      if (!Number.isFinite(amt) || amt <= 0) continue;
-      owner.totalProfit = Number((owner.totalProfit + amt).toFixed(2));
-      owner.accountBalance = Number((owner.accountBalance + amt).toFixed(2));
-      memoryState.transactions.unshift({
-        id: payoutId,
-        userId: owner.id,
-        type: 'Bonus',
-        method: `Daily Yield — ${item.inv.planName}`.slice(0, 180),
-        amount: amt,
-        status: 'Completed',
-        date: stamp,
-        note: `${item.inv.dailyRate} yield payout`.slice(0, 280),
-      });
-      creditedCount += 1;
-    }
-    return creditedCount;
+export interface AuthoritativeRoiSettlementResult {
+  settledCount: number;
+  maturedCount: number;
+  totalYieldCredited: number;
+  totalPrincipalReturned: number;
+  userSummary: Record<string, { balanceDelta: number; profitDelta: number; planCount: number }>;
+}
+
+export async function settleDueRoiAuthoritativeInNeon(params: {
+  requesterId: string;
+  isAdmin: boolean;
+  onlyUserId?: string;
+  forceOneCycleForIds?: string[];
+  bypassGlobalPause?: boolean;
+}): Promise<AuthoritativeRoiSettlementResult> {
+  await ensureNeonSchemaAndSeed();
+  const forceSet = new Set(
+    params.isAdmin && Array.isArray(params.forceOneCycleForIds) ? params.forceOneCycleForIds : []
+  );
+  const currentSettings = await getPlatformSettingsInNeon();
+  if (!params.bypassGlobalPause && !currentSettings.autoRoiGlobalEnabled && forceSet.size === 0) {
+    return {
+      settledCount: 0,
+      maturedCount: 0,
+      totalYieldCredited: 0,
+      totalPrincipalReturned: 0,
+      userSummary: {},
+    };
   }
 
-  let creditedCount = 0;
-  await db.transaction(async (trx) => {
-    const creditsByUser = new Map<string, number>();
-    for (const item of payouts) {
-      const amt = Number(item.yieldAmt.toFixed(2));
-      if (!Number.isFinite(amt) || amt <= 0) continue;
-      const inserted = await trx.insert(transactions).values({
-        id: yieldPayoutTransactionId(item.inv),
-        userId: item.inv.userId,
-        type: 'Bonus',
-        method: `Daily Yield — ${item.inv.planName}`.slice(0, 180),
-        amount: amt,
-        status: 'Completed',
-        date: stamp,
-        note: `${item.inv.dailyRate} yield payout`.slice(0, 280),
-      }).onConflictDoNothing().returning({ id: transactions.id });
-      if (inserted.length === 0) continue;
-      creditsByUser.set(item.inv.userId, (creditsByUser.get(item.inv.userId) ?? 0) + amt);
-      creditedCount += 1;
+  const nowMs = Date.now();
+  const stamp = formatStamp();
+  const userSummary: Record<string, { balanceDelta: number; profitDelta: number; planCount: number }> = {};
+  let settledCount = 0;
+  let maturedCount = 0;
+  let totalYieldCredited = 0;
+  let totalPrincipalReturned = 0;
+
+  const computePlanDelta = (inv: {
+    id: string;
+    userId: string;
+    planName: string;
+    amount: number;
+    dailyRate: string;
+    durationDays: number;
+    startedAt: string;
+    startedAtMs?: number | null;
+    lastAccrualMs?: number | null;
+    payoutCyclesCompleted?: number | null;
+    accruedProfit?: number | null;
+    principalReturned?: boolean | null;
+    autoCompound?: boolean | null;
+    autoRoiEnabled?: boolean | null;
+  }) => {
+    const isForced = params.isAdmin && forceSet.has(inv.id);
+    if (!params.isAdmin && inv.userId !== params.requesterId) return null;
+    if (params.onlyUserId && inv.userId !== params.onlyUserId) return null;
+    if (!isForced && inv.autoRoiEnabled === false) return null;
+
+    const ratePct = parseRoiDailyRatePct(inv.dailyRate);
+    if (ratePct <= 0) return null;
+
+    const duration = Math.max(1, Number(inv.durationDays || 30));
+    const prevCycles = Math.max(0, Number(inv.payoutCyclesCompleted || 0));
+    const remainingCycles = Math.max(0, duration - prevCycles);
+    const baseStartMs =
+      Number(inv.startedAtMs || 0) > 0 ? Number(inv.startedAtMs) : parseRoiStampToMs(inv.startedAt);
+    const prevLastAccrualMs =
+      Number(inv.lastAccrualMs || 0) > 0
+        ? Number(inv.lastAccrualMs)
+        : baseStartMs + prevCycles * ROI_CYCLE_MS;
+
+    const naturalDue =
+      remainingCycles > 0
+        ? Math.min(remainingCycles, Math.floor(Math.max(0, nowMs - prevLastAccrualMs) / ROI_CYCLE_MS))
+        : 0;
+    const cyclesToSettle =
+      remainingCycles > 0
+        ? isForced
+          ? Math.min(remainingCycles, Math.max(1, naturalDue))
+          : naturalDue
+        : 0;
+
+    let workingPrincipal = Number(inv.amount || 0);
+    let totalCycleProfit = 0;
+    for (let i = 0; i < cyclesToSettle; i++) {
+      const cycleYield = Number(((workingPrincipal * ratePct) / 100).toFixed(2));
+      totalCycleProfit = Number((totalCycleProfit + cycleYield).toFixed(2));
+      if (inv.autoCompound) {
+        workingPrincipal = Number((workingPrincipal + cycleYield).toFixed(2));
+      }
     }
 
-    for (const [uid, credit] of creditsByUser.entries()) {
+    const nextCycles = prevCycles + cyclesToSettle;
+    const maturedNow = nextCycles >= duration;
+    const shouldReturnPrincipal = maturedNow && !inv.principalReturned;
+    const principalReturnedAmount = shouldReturnPrincipal ? Number(workingPrincipal.toFixed(2)) : 0;
+
+    if (cyclesToSettle === 0 && !shouldReturnPrincipal) return null;
+
+    const roiCreditToBalance = inv.autoCompound ? 0 : totalCycleProfit;
+    const nextAccrualMs = isForced
+      ? Math.max(nowMs, prevLastAccrualMs + cyclesToSettle * ROI_CYCLE_MS)
+      : prevLastAccrualMs + cyclesToSettle * ROI_CYCLE_MS;
+
+    return {
+      isForced,
+      prevCycles,
+      cyclesToSettle,
+      nextCycles,
+      maturedNow,
+      shouldReturnPrincipal,
+      totalCycleProfit,
+      principalReturnedAmount,
+      roiCreditToBalance,
+      workingPrincipal,
+      nextAccruedProfit: Number((Number(inv.accruedProfit || 0) + totalCycleProfit).toFixed(2)),
+      nextAccrualMs,
+      ratePct,
+      duration,
+    };
+  };
+
+  if (!isDatabaseConfigured) {
+    for (const inv of memoryState.investments) {
+      if (inv.status !== 'Active') continue;
+      const calc = computePlanDelta(inv);
+      if (!calc) continue;
+
+      inv.amount = calc.workingPrincipal;
+      inv.payoutCyclesCompleted = calc.nextCycles;
+      inv.accruedProfit = calc.nextAccruedProfit;
+      inv.lastAccrualMs = calc.nextAccrualMs;
+      inv.lastPayoutAt = stamp;
+      inv.status = calc.maturedNow ? 'Completed' : 'Active';
+      inv.principalReturned = Boolean(inv.principalReturned || calc.shouldReturnPrincipal);
+
+      const owner = memoryState.users.find((u) => u.id === inv.userId);
+      if (!owner) continue;
+
+      if (calc.totalCycleProfit > 0) {
+        const roiTxId = `ROI-${inv.id}-C${calc.prevCycles + 1}-${calc.nextCycles}`;
+        if (!memoryState.transactions.some((t) => t.id === roiTxId)) {
+          memoryState.transactions.unshift({
+            id: roiTxId,
+            userId: inv.userId,
+            type: 'Bonus',
+            method: `Auto ROI — ${inv.planName}`.slice(0, 180),
+            amount: calc.totalCycleProfit,
+            status: 'Completed',
+            date: stamp,
+            note: `Cycle ${calc.nextCycles}/${calc.duration} (${calc.ratePct.toFixed(2)}%/d)${
+              inv.autoCompound ? ' · Compounded' : ''
+            }`.slice(0, 280),
+          });
+        }
+      }
+
+      if (calc.principalReturnedAmount > 0) {
+        const matTxId = `ROI-MAT-${inv.id}`;
+        if (!memoryState.transactions.some((t) => t.id === matTxId)) {
+          memoryState.transactions.unshift({
+            id: matTxId,
+            userId: inv.userId,
+            type: 'Bonus',
+            method: `Plan Maturity Return — ${inv.planName}`.slice(0, 180),
+            amount: calc.principalReturnedAmount,
+            status: 'Completed',
+            date: stamp,
+            note: `Principal returned after ${calc.duration} completed cycles`.slice(0, 280),
+          });
+        }
+      }
+
+      const deltaBal = Number((calc.roiCreditToBalance + calc.principalReturnedAmount).toFixed(2));
+      owner.totalProfit = Number((owner.totalProfit + calc.totalCycleProfit).toFixed(2));
+      owner.accountBalance = Number((owner.accountBalance + deltaBal).toFixed(2));
+
+      const entry = userSummary[inv.userId] || { balanceDelta: 0, profitDelta: 0, planCount: 0 };
+      entry.profitDelta = Number((entry.profitDelta + calc.totalCycleProfit).toFixed(2));
+      entry.balanceDelta = Number((entry.balanceDelta + deltaBal).toFixed(2));
+      entry.planCount += 1;
+      userSummary[inv.userId] = entry;
+
+      settledCount += 1;
+      if (calc.maturedNow) maturedCount += 1;
+      totalYieldCredited = Number((totalYieldCredited + calc.totalCycleProfit).toFixed(2));
+      totalPrincipalReturned = Number((totalPrincipalReturned + calc.principalReturnedAmount).toFixed(2));
+    }
+
+    return {
+      settledCount,
+      maturedCount,
+      totalYieldCredited,
+      totalPrincipalReturned,
+      userSummary,
+    };
+  }
+
+  await db.transaction(async (trx) => {
+    const activeRows = params.onlyUserId
+      ? await trx
+          .select()
+          .from(investments)
+          .where(and(eq(investments.status, 'Active'), eq(investments.userId, params.onlyUserId)))
+      : await trx.select().from(investments).where(eq(investments.status, 'Active'));
+
+    for (const inv of activeRows) {
+      const calc = computePlanDelta(inv);
+      if (!calc) continue;
+
+      const updated = await trx
+        .update(investments)
+        .set({
+          status: calc.maturedNow ? 'Completed' : 'Active',
+          amount: calc.workingPrincipal,
+          lastAccrualMs: calc.nextAccrualMs,
+          lastPayoutAt: stamp,
+          payoutCyclesCompleted: calc.nextCycles,
+          accruedProfit: calc.nextAccruedProfit,
+          principalReturned: Boolean(inv.principalReturned || calc.shouldReturnPrincipal),
+        })
+        .where(
+          and(
+            eq(investments.id, inv.id),
+            eq(investments.status, 'Active'),
+            eq(investments.payoutCyclesCompleted, calc.prevCycles)
+          )
+        )
+        .returning({ id: investments.id });
+
+      if (updated.length === 0) continue;
+
+      if (calc.totalCycleProfit > 0) {
+        await trx
+          .insert(transactions)
+          .values({
+            id: `ROI-${inv.id}-C${calc.prevCycles + 1}-${calc.nextCycles}`,
+            userId: inv.userId,
+            type: 'Bonus',
+            method: `Auto ROI — ${inv.planName}`.slice(0, 180),
+            amount: calc.totalCycleProfit,
+            status: 'Completed',
+            date: stamp,
+            note: `Cycle ${calc.nextCycles}/${calc.duration} (${calc.ratePct.toFixed(2)}%/d)${
+              inv.autoCompound ? ' · Compounded' : ''
+            }`.slice(0, 280),
+          })
+          .onConflictDoNothing();
+      }
+
+      if (calc.principalReturnedAmount > 0) {
+        await trx
+          .insert(transactions)
+          .values({
+            id: `ROI-MAT-${inv.id}`,
+            userId: inv.userId,
+            type: 'Bonus',
+            method: `Plan Maturity Return — ${inv.planName}`.slice(0, 180),
+            amount: calc.principalReturnedAmount,
+            status: 'Completed',
+            date: stamp,
+            note: `Principal returned after ${calc.duration} completed cycles`.slice(0, 280),
+          })
+          .onConflictDoNothing();
+      }
+
+      const deltaBal = Number((calc.roiCreditToBalance + calc.principalReturnedAmount).toFixed(2));
+      const entry = userSummary[inv.userId] || { balanceDelta: 0, profitDelta: 0, planCount: 0 };
+      entry.profitDelta = Number((entry.profitDelta + calc.totalCycleProfit).toFixed(2));
+      entry.balanceDelta = Number((entry.balanceDelta + deltaBal).toFixed(2));
+      entry.planCount += 1;
+      userSummary[inv.userId] = entry;
+
+      settledCount += 1;
+      if (calc.maturedNow) maturedCount += 1;
+      totalYieldCredited = Number((totalYieldCredited + calc.totalCycleProfit).toFixed(2));
+      totalPrincipalReturned = Number((totalPrincipalReturned + calc.principalReturnedAmount).toFixed(2));
+    }
+
+    for (const [uid, delta] of Object.entries(userSummary)) {
+      if (!delta.balanceDelta && !delta.profitDelta) continue;
       await trx
         .update(users)
         .set({
-          totalProfit: sql`${users.totalProfit} + ${credit}`,
-          accountBalance: sql`${users.accountBalance} + ${credit}`,
+          totalProfit: sql`${users.totalProfit} + ${delta.profitDelta}`,
+          accountBalance: sql`${users.accountBalance} + ${delta.balanceDelta}`,
           updatedAt: new Date(),
         })
         .where(eq(users.id, uid));
     }
   });
 
-  return creditedCount;
+  return {
+    settledCount,
+    maturedCount,
+    totalYieldCredited,
+    totalPrincipalReturned,
+    userSummary,
+  };
 }
 
 export async function toggleInvestmentSettingsInNeon(params: {
@@ -2122,95 +2567,6 @@ export async function toggleInvestmentSettingsInNeon(params: {
 
   await db.update(investments).set(updates).where(eq(investments.id, params.invId));
   return true;
-}
-
-export async function settleRoiPlanInNeon(params: {
-  requesterId: string;
-  isAdmin: boolean;
-  investmentUpdates: Array<{ investment: RepoInvestment }>;
-  transactions: RepoTransaction[];
-  userDeltas: Record<string, { balanceDelta: number; profitDelta: number }>;
-}): Promise<{ settledCount: number }> {
-  await ensureNeonSchemaAndSeed();
-  if (params.investmentUpdates.length === 0) return { settledCount: 0 };
-
-  const allowedUpdates = params.investmentUpdates.filter(
-    (u) => params.isAdmin || u.investment.userId === params.requesterId
-  );
-  const allowedTxs = params.transactions.filter(
-    (t) => params.isAdmin || t.userId === params.requesterId
-  );
-
-  if (!isDatabaseConfigured) {
-    for (const upd of allowedUpdates) {
-      const idx = memoryState.investments.findIndex((i) => i.id === upd.investment.id);
-      if (idx >= 0) {
-        memoryState.investments[idx] = { ...memoryState.investments[idx], ...upd.investment };
-      }
-    }
-    for (const tx of allowedTxs) {
-      if (!memoryState.transactions.some((t) => t.id === tx.id)) {
-        memoryState.transactions.unshift(tx);
-      }
-    }
-    for (const [uid, delta] of Object.entries(params.userDeltas)) {
-      if (!params.isAdmin && uid !== params.requesterId) continue;
-      const u = memoryState.users.find((usr) => usr.id === uid);
-      if (!u) continue;
-      u.totalProfit = Number((u.totalProfit + delta.profitDelta).toFixed(2));
-      u.accountBalance = Number((u.accountBalance + delta.balanceDelta).toFixed(2));
-    }
-    return { settledCount: allowedUpdates.length };
-  }
-
-  await db.transaction(async (trx) => {
-    for (const upd of allowedUpdates) {
-      const inv = upd.investment;
-      await trx
-        .update(investments)
-        .set({
-          status: inv.status,
-          amount: Number(inv.amount.toFixed(2)),
-          lastAccrualMs: inv.lastAccrualMs ?? null,
-          lastPayoutAt: inv.lastPayoutAt ?? null,
-          payoutCyclesCompleted: inv.payoutCyclesCompleted ?? 0,
-          accruedProfit: Number((inv.accruedProfit ?? 0).toFixed(2)),
-          principalReturned: Boolean(inv.principalReturned),
-        })
-        .where(eq(investments.id, inv.id));
-    }
-
-    for (const tx of allowedTxs) {
-      await trx
-        .insert(transactions)
-        .values({
-          id: tx.id,
-          userId: tx.userId,
-          type: tx.type,
-          method: tx.method.slice(0, 180),
-          amount: Number(tx.amount.toFixed(2)),
-          status: tx.status,
-          date: tx.date.slice(0, 40),
-          note: tx.note?.slice(0, 280) || null,
-        })
-        .onConflictDoNothing();
-    }
-
-    for (const [uid, delta] of Object.entries(params.userDeltas)) {
-      if (!params.isAdmin && uid !== params.requesterId) continue;
-      if (!delta.balanceDelta && !delta.profitDelta) continue;
-      await trx
-        .update(users)
-        .set({
-          totalProfit: sql`${users.totalProfit} + ${delta.profitDelta}`,
-          accountBalance: sql`${users.accountBalance} + ${delta.balanceDelta}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, uid));
-    }
-  });
-
-  return { settledCount: allowedUpdates.length };
 }
 
 export async function toggleUserStatusInNeon(

@@ -105,7 +105,16 @@ export function TransferFundsView({
   const [cloudRecipient, setCloudRecipient] = useState<TransferDirectoryEntry | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
   const [sendingBusy, setSendingBusy] = useState(false);
+  const [pendingTransfer, setPendingTransfer] = useState<{
+    recipientName: string;
+    recipientTag: string;
+    amount: number;
+    note: string;
+    cloudRecipient?: TransferDirectoryEntry | null;
+    localRecipient?: UserAccount | null;
+  } | null>(null);
 
+  const transferEnabled = store.platformSettings?.transferEnabled !== false;
   const otherUsers = store.users.filter((u) => u.id !== user.id);
   const matchedLocalRecipient = otherUsers.find(
     (u) =>
@@ -114,6 +123,10 @@ export function TransferFundsView({
   );
 
   const handleLookupCloudRecipient = async (codeOverride?: string) => {
+    if (!transferEnabled) {
+      onNotify('Internal transfers are currently disabled by Platform Administration.', 'error');
+      return;
+    }
     const queryCode = (codeOverride ?? recipientQuery).trim().toUpperCase();
     if (!queryCode) {
       setCloudRecipient(null);
@@ -131,8 +144,8 @@ export function TransferFundsView({
       } else {
         setCloudRecipient(found);
       }
-    } catch {
-      onNotify('Unable to verify recipient ID right now.', 'error');
+    } catch (err: any) {
+      onNotify(err?.message || 'Unable to verify recipient ID right now.', 'error');
     } finally {
       setLookupBusy(false);
     }
@@ -140,6 +153,10 @@ export function TransferFundsView({
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!transferEnabled) {
+      onNotify('Transfer of funds is currently disabled by Platform Administration.', 'error');
+      return;
+    }
     const amount = Number(amountInput);
     if (!amount || amount <= 0) {
       onNotify('Enter a valid transfer amount greater than $0.00.', 'error');
@@ -159,8 +176,8 @@ export function TransferFundsView({
             recipient = found;
             setCloudRecipient(found);
           }
-        } catch {
-          onNotify('Unable to verify recipient ID right now. Please try again.', 'error');
+        } catch (err: any) {
+          onNotify(err?.message || 'Unable to verify recipient ID right now. Please try again.', 'error');
           return;
         }
       }
@@ -169,25 +186,13 @@ export function TransferFundsView({
         return;
       }
 
-      setSendingBusy(true);
-      try {
-        await cloudSendTransfer({
-          fromUser: user,
-          recipient,
-          amount,
-          note: noteInput,
-        });
-        setAmountInput('');
-        setNoteInput('');
-        onNotify(
-          `Sent $${amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${recipient.displayName}. Settlement completes when they open AssetCrest.`,
-          'success'
-        );
-      } catch {
-        onNotify('Cloud transfer failed. Verify balance and try again.', 'error');
-      } finally {
-        setSendingBusy(false);
-      }
+      setPendingTransfer({
+        recipientName: recipient.displayName,
+        recipientTag: recipient.referralCode,
+        amount,
+        note: noteInput.trim(),
+        cloudRecipient: recipient,
+      });
       return;
     }
 
@@ -196,26 +201,75 @@ export function TransferFundsView({
       return;
     }
 
+    setPendingTransfer({
+      recipientName: matchedLocalRecipient.name,
+      recipientTag: matchedLocalRecipient.email,
+      amount,
+      note: noteInput.trim(),
+      localRecipient: matchedLocalRecipient,
+    });
+  };
+
+  const executeConfirmedTransfer = async () => {
+    if (!pendingTransfer || sendingBusy) return;
+    if (!transferEnabled) {
+      setPendingTransfer(null);
+      onNotify('Transfer of funds is currently disabled by Platform Administration.', 'error');
+      return;
+    }
+    const { amount, note } = pendingTransfer;
+
+    if (isCloudMode && pendingTransfer.cloudRecipient) {
+      const recipient = pendingTransfer.cloudRecipient;
+      setSendingBusy(true);
+      try {
+        await cloudSendTransfer({
+          fromUser: user,
+          recipient,
+          amount,
+          note,
+        });
+        setPendingTransfer(null);
+        setAmountInput('');
+        setNoteInput('');
+        onNotify(
+          `Sent $${amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${recipient.displayName}.`,
+          'success'
+        );
+      } catch (err: any) {
+        onNotify(err?.message || 'Cloud transfer failed. Verify balance and try again.', 'error');
+      } finally {
+        setSendingBusy(false);
+      }
+      return;
+    }
+
+    const localRecipient = pendingTransfer.localRecipient;
+    if (!localRecipient) {
+      setPendingTransfer(null);
+      return;
+    }
+
     const stamp = formatNowStamp();
     const outTx: TransactionRecord = {
       id: nextRecordId('TRF'),
       userId: user.id,
       type: 'Transfer Out',
-      method: `To ${matchedLocalRecipient.name} (${matchedLocalRecipient.email})`,
+      method: `To ${localRecipient.name} (${localRecipient.email})`,
       amount,
       status: 'Completed',
       date: stamp,
-      note: noteInput.trim() || undefined,
+      note: note || undefined,
     };
     const inTx: TransactionRecord = {
       id: nextRecordId('TRF'),
-      userId: matchedLocalRecipient.id,
+      userId: localRecipient.id,
       type: 'Transfer In',
       method: `From ${user.name} (${user.email})`,
       amount,
       status: 'Completed',
       date: stamp,
-      note: noteInput.trim() || undefined,
+      note: note || undefined,
     };
 
     updateAssetCrestStore((prev) => ({
@@ -224,7 +278,7 @@ export function TransferFundsView({
         if (u.id === user.id) {
           return { ...u, accountBalance: Number((u.accountBalance - amount).toFixed(2)) };
         }
-        if (u.id === matchedLocalRecipient.id) {
+        if (u.id === localRecipient.id) {
           return { ...u, accountBalance: Number((u.accountBalance + amount).toFixed(2)) };
         }
         return u;
@@ -233,16 +287,17 @@ export function TransferFundsView({
       activityLogs: appendActivityLog(prev, {
         actorId: user.id,
         actorName: user.name,
-        action: `Sent internal transfer to ${matchedLocalRecipient.name}`,
+        action: `Sent internal transfer to ${localRecipient.name}`,
         category: 'withdrawal',
         detail: `$${amount.toFixed(2)}`,
       }),
     }));
 
+    setPendingTransfer(null);
     setAmountInput('');
     setNoteInput('');
     onNotify(
-      `Transferred $${amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${matchedLocalRecipient.name}.`,
+      `Transferred $${amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} to ${localRecipient.name}.`,
       'success'
     );
   };
@@ -254,6 +309,18 @@ export function TransferFundsView({
         crumb="Transfer Funds"
         onDashboard={() => onNavigate('dashboard')}
       />
+
+      {!transferEnabled && (
+        <div
+          role="alert"
+          className="rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2.5"
+        >
+          <Lock className="h-4 w-4 shrink-0" />
+          <span>
+            <strong>Transfer of Funds Disabled:</strong> Internal user-to-user transfers are currently paused by Platform Administration.
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <form
@@ -287,20 +354,21 @@ export function TransferFundsView({
             <div className="flex gap-2">
               <input
                 type="text"
+                disabled={!transferEnabled}
                 value={recipientQuery}
                 onChange={(e) => {
                   setRecipientQuery(e.target.value);
                   if (isCloudMode) setCloudRecipient(null);
                 }}
                 placeholder={isCloudMode ? 'e.g. AC102AB' : 'e.g. investor@example.com'}
-                className="flex-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865]"
+                className="flex-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865] disabled:opacity-50 disabled:cursor-not-allowed"
               />
               {isCloudMode && (
                 <button
                   type="button"
-                  disabled={lookupBusy}
+                  disabled={!transferEnabled || lookupBusy}
                   onClick={() => void handleLookupCloudRecipient()}
-                  className="px-3.5 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-[#2b4865] dark:text-sky-400 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-3.5 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-[#2b4865] dark:text-sky-400 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Search className="h-3.5 w-3.5" />
                   {lookupBusy ? 'Checking...' : 'Verify ID'}
@@ -339,10 +407,11 @@ export function TransferFundsView({
                 type="number"
                 min="1"
                 step="0.01"
+                disabled={!transferEnabled}
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
                 placeholder="0.00"
-                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm font-mono tabular-nums text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865]"
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm font-mono tabular-nums text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865] disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
             <div>
@@ -351,21 +420,26 @@ export function TransferFundsView({
               </label>
               <input
                 type="text"
+                disabled={!transferEnabled}
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 placeholder="e.g. Portfolio settlement"
-                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865]"
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#2b4865] disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
           </div>
 
           <button
             type="submit"
-            disabled={sendingBusy}
-            className="bg-[#2b4865] hover:bg-[#223a52] text-white text-sm font-medium px-5 py-2.5 rounded-md inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+            disabled={!transferEnabled || sendingBusy}
+            className="bg-[#2b4865] hover:bg-[#223a52] text-white text-sm font-medium px-5 py-2.5 rounded-md inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Send className="h-4 w-4" />
-            {sendingBusy ? 'Sending...' : 'Send Internal Transfer'}
+            {!transferEnabled
+              ? 'Transfers Disabled'
+              : sendingBusy
+              ? 'Sending...'
+              : 'Send Internal Transfer'}
           </button>
         </form>
 
@@ -393,12 +467,13 @@ export function TransferFundsView({
                   <button
                     key={member.id}
                     type="button"
+                    disabled={!transferEnabled}
                     onClick={() => {
                       const codeOrEmail = isCloudMode ? member.referralCode : member.email;
                       setRecipientQuery(codeOrEmail);
                       if (isCloudMode) void handleLookupCloudRecipient(member.referralCode);
                     }}
-                    className="w-full text-left p-2.5 rounded-md border border-slate-200 dark:border-slate-700 hover:border-[#2b4865] dark:hover:border-sky-400 transition cursor-pointer"
+                    className="w-full text-left p-2.5 rounded-md border border-slate-200 dark:border-slate-700 hover:border-[#2b4865] dark:hover:border-sky-400 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-slate-800 dark:text-slate-100">
@@ -418,6 +493,76 @@ export function TransferFundsView({
           )}
         </div>
       </div>
+
+      {pendingTransfer && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-transfer-title"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+            <div>
+              <h3 id="confirm-transfer-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                Confirm Internal Transfer
+              </h3>
+              <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Are you sure you want to send{' '}
+                <strong className="font-mono text-slate-800 dark:text-white">
+                  ${pendingTransfer.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </strong>{' '}
+                to <strong>{pendingTransfer.recipientName}</strong> ({pendingTransfer.recipientTag})?
+              </p>
+            </div>
+            <div className="p-3 rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Recipient</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                  {pendingTransfer.recipientName}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Transfer ID / Account</span>
+                <span className="font-mono text-slate-700 dark:text-slate-200">
+                  {pendingTransfer.recipientTag}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Amount</span>
+                <span className="font-mono font-bold text-[#2b4865] dark:text-sky-400">
+                  ${pendingTransfer.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              {pendingTransfer.note && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500 shrink-0">Note</span>
+                  <span className="text-right text-slate-700 dark:text-slate-200 truncate">
+                    {pendingTransfer.note}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={sendingBusy}
+                onClick={() => setPendingTransfer(null)}
+                className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={sendingBusy}
+                onClick={() => void executeConfirmedTransfer()}
+                className="px-4 py-2 rounded bg-[#2b4865] hover:bg-[#223a52] text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {sendingBusy ? 'Sending...' : 'Yes, Complete Transfer'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -435,6 +580,7 @@ export function CryptoSwapView({
   const [toSymbol, setToSymbol] = useState<CryptoAssetSymbol>('BTC');
   const [fromAmountInput, setFromAmountInput] = useState('');
   const [swapping, setSwapping] = useState(false);
+  const [pendingSwapOpen, setPendingSwapOpen] = useState(false);
   const { prices: livePrices, loading: pricesLoading, error: pricesError } = useLiveCryptoPrices();
 
   const getAssetBalance = (sym: CryptoAssetSymbol): number => {
@@ -486,7 +632,12 @@ export function CryptoSwapView({
       onNotify(`Insufficient ${fromSymbol} balance available for swap.`, 'error');
       return;
     }
+    setPendingSwapOpen(true);
+  };
 
+  const executeConfirmedSwap = async () => {
+    if (swapping || typeof fromPrice !== 'number' || typeof toPrice !== 'number' || fromPrice <= 0 || toPrice <= 0) return;
+    setPendingSwapOpen(false);
     if (isCloudMode) {
       setSwapping(true);
       try {
@@ -737,6 +888,66 @@ export function CryptoSwapView({
           </div>
         </div>
       </div>
+
+      {pendingSwapOpen && typeof fromPrice === 'number' && typeof toPrice === 'number' && fromPrice > 0 && toPrice > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-swap-title"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+            <div>
+              <h3 id="confirm-swap-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                Confirm Crypto Swap
+              </h3>
+              <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Are you sure you want to convert{' '}
+                <strong className="font-mono text-slate-800 dark:text-white">
+                  {parsedFrom} {fromSymbol}
+                </strong>{' '}
+                into{' '}
+                <strong className="font-mono text-emerald-600 dark:text-emerald-400">
+                  {estimatedReceive.toFixed(6)} {toSymbol}
+                </strong>
+                ?
+              </p>
+            </div>
+            <div className="p-3 rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Live Exchange Rate</span>
+                <span className="font-mono text-slate-700 dark:text-slate-200">
+                  1 {fromSymbol} = {(fromPrice / toPrice).toFixed(6)} {toSymbol}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Swap Value / Spread Fee (0.25%)</span>
+                <span className="font-mono text-slate-700 dark:text-slate-200">
+                  ${grossUsdValue.toFixed(2)} / ${feeUsd.toFixed(2)}
+                </span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={swapping}
+                onClick={() => setPendingSwapOpen(false)}
+                className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={swapping}
+                onClick={() => void executeConfirmedSwap()}
+                className="px-4 py-2 rounded bg-[#2b4865] hover:bg-[#223a52] text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {swapping ? 'Executing...' : 'Yes, Complete Swap'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -212,8 +212,29 @@ export interface PlatformSettings {
   referralBonusPct: number;
   autoRoiGlobalEnabled: boolean;
   allowNewRegistrations: boolean;
+  transferEnabled: boolean;
   maintenanceNotice: string;
   updatedAt: string;
+}
+
+export function formatWalletDisplayName(wallet: {
+  cryptocurrency: string;
+  symbol: string;
+}): string {
+  const name = wallet.cryptocurrency?.trim() || wallet.symbol?.trim() || 'Crypto';
+  const sym = wallet.symbol?.trim().toUpperCase();
+  if (!sym || name.toUpperCase() === sym || name.toUpperCase().includes(`(${sym})`)) {
+    return name;
+  }
+  return `${name} (${sym})`;
+}
+
+export function formatWalletMethodLabel(wallet: {
+  cryptocurrency: string;
+  symbol: string;
+  network: string;
+}): string {
+  return `${formatWalletDisplayName(wallet)} · ${wallet.network}`;
 }
 
 export interface AssetCrestStore {
@@ -519,6 +540,7 @@ export const DEFAULT_SEED_STORE: AssetCrestStore = {
     referralBonusPct: 5,
     autoRoiGlobalEnabled: true,
     allowNewRegistrations: true,
+    transferEnabled: true,
     maintenanceNotice: '',
     updatedAt: '2026-11-23 00:00',
   },

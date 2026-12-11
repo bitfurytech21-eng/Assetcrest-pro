@@ -78,11 +78,12 @@ import {
   cloudAdminApproveWithdrawal,
   cloudAdminDeclineDeposit,
   cloudAdminDeclineWithdrawal,
+  cloudAdminDistributeYields,
   cloudAdminToggleUserStatus,
+  cloudAdminUpdatePlatformSettings,
   cloudDeleteCryptoWallet,
   cloudLogVisitorLocation,
   cloudSaveCryptoWallet,
-  cloudSettleRoiPlan,
   cloudToggleInvestmentSettings,
   queuePendingLocationLog,
   signOutCloud,
@@ -232,6 +233,19 @@ export function AdminConsoleShell({
   useEffect(() => {
     setSettingsForm(store.platformSettings);
   }, [store.platformSettings]);
+
+  // Admin confirmation modal state for deposits, withdrawals, and ROI payouts
+  type PendingAdminTxAction =
+    | { kind: 'approve-deposit'; tx: TransactionRecord; ownerName: string }
+    | { kind: 'decline-deposit'; tx: TransactionRecord; ownerName: string }
+    | { kind: 'approve-withdrawal'; tx: TransactionRecord; ownerName: string }
+    | { kind: 'decline-withdrawal'; tx: TransactionRecord; ownerName: string }
+    | { kind: 'settle-roi-single'; inv: ActiveInvestment; ownerName: string; dailyYield: number }
+    | { kind: 'settle-roi-all'; count: number; totalYield: number };
+
+  const [pendingTxAction, setPendingTxAction] = useState<PendingAdminTxAction | null>(null);
+  const [rejectionReasonInput, setRejectionReasonInput] = useState('');
+  const [txActionBusy, setTxActionBusy] = useState(false);
 
   // Crypto Wallets management state
   const [walletSearch, setWalletSearch] = useState('');
@@ -384,7 +398,7 @@ export function AdminConsoleShell({
   };
 
   // --- Admin Action Handlers ---
-  const handleApproveDeposit = async (tx: TransactionRecord) => {
+  const executeApproveDeposit = async (tx: TransactionRecord) => {
     if (tx.status === 'Completed') return;
     if (isCloudMode) {
       const targetUser = store.users.find((u) => u.id === tx.userId);
@@ -437,11 +451,17 @@ export function AdminConsoleShell({
     onNotify(`Approved deposit ${tx.id} and credited $${tx.amount.toLocaleString('en-US')}.`, 'success');
   };
 
-  const handleRejectDeposit = async (tx: TransactionRecord) => {
+  const executeRejectDeposit = async (tx: TransactionRecord, reason?: string) => {
     if (tx.status !== 'Pending') return;
+    const cleanReason = (reason || '').trim();
+    const noteWithReason = cleanReason
+      ? tx.note
+        ? `${tx.note} | Rejection Reason: ${cleanReason}`
+        : `Rejection Reason: ${cleanReason}`
+      : tx.note;
     if (isCloudMode) {
       try {
-        await cloudAdminDeclineDeposit(tx);
+        await cloudAdminDeclineDeposit(tx, cleanReason || undefined);
         updateAssetCrestStore((prev) => ({
           ...prev,
           activityLogs: appendActivityLog(prev, {
@@ -449,7 +469,7 @@ export function AdminConsoleShell({
             actorName: user.name,
             action: `Declined deposit ${tx.id}`,
             category: 'deposit',
-            detail: `$${tx.amount.toFixed(2)}`,
+            detail: cleanReason ? `$${tx.amount.toFixed(2)} · ${cleanReason}` : `$${tx.amount.toFixed(2)}`,
           }),
         }));
         onNotify(`Cancelled deposit ${tx.id}.`, 'info');
@@ -462,20 +482,20 @@ export function AdminConsoleShell({
     updateAssetCrestStore((prev) => ({
       ...prev,
       transactions: prev.transactions.map((t) =>
-        t.id === tx.id ? { ...t, status: 'Cancelled' } : t
+        t.id === tx.id ? { ...t, status: 'Cancelled', note: noteWithReason } : t
       ),
       activityLogs: appendActivityLog(prev, {
         actorId: user.id,
         actorName: user.name,
         action: `Declined deposit ${tx.id}`,
         category: 'deposit',
-        detail: `$${tx.amount.toFixed(2)}`,
+        detail: cleanReason ? `$${tx.amount.toFixed(2)} · ${cleanReason}` : `$${tx.amount.toFixed(2)}`,
       }),
     }));
     onNotify(`Cancelled deposit ${tx.id}.`, 'info');
   };
 
-  const handleApproveWithdrawal = async (tx: TransactionRecord) => {
+  const executeApproveWithdrawal = async (tx: TransactionRecord) => {
     if (tx.status !== 'Pending') return;
     if (isCloudMode) {
       try {
@@ -513,8 +533,14 @@ export function AdminConsoleShell({
     onNotify(`Approved withdrawal ${tx.id} ($${tx.amount.toLocaleString('en-US')}).`, 'success');
   };
 
-  const handleDeclineWithdrawal = async (tx: TransactionRecord) => {
+  const executeDeclineWithdrawal = async (tx: TransactionRecord, reason?: string) => {
     if (tx.status !== 'Pending') return;
+    const cleanReason = (reason || '').trim();
+    const noteWithReason = cleanReason
+      ? tx.note
+        ? `${tx.note} | Rejection Reason: ${cleanReason}`
+        : `Rejection Reason: ${cleanReason}`
+      : tx.note;
     if (isCloudMode) {
       const targetUser = store.users.find((u) => u.id === tx.userId);
       if (!targetUser) {
@@ -522,7 +548,7 @@ export function AdminConsoleShell({
         return;
       }
       try {
-        await cloudAdminDeclineWithdrawal(tx, targetUser);
+        await cloudAdminDeclineWithdrawal(tx, targetUser, cleanReason || undefined);
         updateAssetCrestStore((prev) => ({
           ...prev,
           activityLogs: appendActivityLog(prev, {
@@ -530,7 +556,9 @@ export function AdminConsoleShell({
             actorName: user.name,
             action: `Refunded declined withdrawal ${tx.id}`,
             category: 'withdrawal',
-            detail: `$${tx.amount.toFixed(2)} returned to ${targetUser.name}`,
+            detail: cleanReason
+              ? `$${tx.amount.toFixed(2)} returned to ${targetUser.name} · ${cleanReason}`
+              : `$${tx.amount.toFixed(2)} returned to ${targetUser.name}`,
           }),
         }));
         onNotify(`Declined withdrawal ${tx.id} and refunded $${tx.amount.toLocaleString('en-US')} to user balance.`, 'info');
@@ -543,7 +571,7 @@ export function AdminConsoleShell({
     updateAssetCrestStore((prev) => ({
       ...prev,
       transactions: prev.transactions.map((t) =>
-        t.id === tx.id ? { ...t, status: 'Cancelled' } : t
+        t.id === tx.id ? { ...t, status: 'Cancelled', note: noteWithReason } : t
       ),
       users: prev.users.map((u) =>
         u.id === tx.userId
@@ -555,10 +583,34 @@ export function AdminConsoleShell({
         actorName: user.name,
         action: `Refunded declined withdrawal ${tx.id}`,
         category: 'withdrawal',
-        detail: `$${tx.amount.toFixed(2)}`,
+        detail: cleanReason ? `$${tx.amount.toFixed(2)} · ${cleanReason}` : `$${tx.amount.toFixed(2)}`,
       }),
     }));
     onNotify(`Declined withdrawal ${tx.id} and refunded $${tx.amount.toLocaleString('en-US')} to user balance.`, 'info');
+  };
+
+  const requestApproveDeposit = (tx: TransactionRecord) => {
+    const owner = store.users.find((u) => u.id === tx.userId);
+    setRejectionReasonInput('');
+    setPendingTxAction({ kind: 'approve-deposit', tx, ownerName: owner?.name || tx.userId });
+  };
+
+  const requestDeclineDeposit = (tx: TransactionRecord) => {
+    const owner = store.users.find((u) => u.id === tx.userId);
+    setRejectionReasonInput('');
+    setPendingTxAction({ kind: 'decline-deposit', tx, ownerName: owner?.name || tx.userId });
+  };
+
+  const requestApproveWithdrawal = (tx: TransactionRecord) => {
+    const owner = store.users.find((u) => u.id === tx.userId);
+    setRejectionReasonInput('');
+    setPendingTxAction({ kind: 'approve-withdrawal', tx, ownerName: owner?.name || tx.userId });
+  };
+
+  const requestDeclineWithdrawal = (tx: TransactionRecord) => {
+    const owner = store.users.find((u) => u.id === tx.userId);
+    setRejectionReasonInput('');
+    setPendingTxAction({ kind: 'decline-withdrawal', tx, ownerName: owner?.name || tx.userId });
   };
 
   const handleToggleUserStatus = async (target: UserAccount) => {
@@ -856,7 +908,23 @@ export function AdminConsoleShell({
     );
   };
 
-  const handlePayoutInvestmentYield = async (inv: ActiveInvestment) => {
+  const requestPayoutInvestmentYield = (inv: ActiveInvestment) => {
+    const snap = getInvestmentRoiSnapshot(inv, roiClockMs);
+    if (snap.isMatured) {
+      onNotify('This plan has already completed all scheduled ROI cycles.', 'info');
+      return;
+    }
+    const owner = store.users.find((u) => u.id === inv.userId);
+    setRejectionReasonInput('');
+    setPendingTxAction({
+      kind: 'settle-roi-single',
+      inv,
+      ownerName: owner?.name || inv.userId,
+      dailyYield: snap.dailyYield,
+    });
+  };
+
+  const executePayoutInvestmentYield = async (inv: ActiveInvestment) => {
     const existingTxIds = new Set(store.transactions.map((t) => t.id));
     const plan = computeRoiSettlementPlan(store.investments, {
       nowMs: Date.now(),
@@ -870,7 +938,11 @@ export function AdminConsoleShell({
 
     if (isCloudMode) {
       try {
-        await cloudSettleRoiPlan(plan, store.users);
+        const count = await cloudAdminDistributeYields([{ inv }]);
+        if (count === 0) {
+          onNotify('This plan has already completed all scheduled ROI cycles.', 'info');
+          return;
+        }
       } catch {
         onNotify('Failed to credit yield cycle in Cloud.', 'error');
         return;
@@ -897,7 +969,30 @@ export function AdminConsoleShell({
     );
   };
 
-  const handleDistributeAllYields = async () => {
+  const requestDistributeAllYields = () => {
+    if (activeInvestments.length === 0) {
+      onNotify('No active investments to distribute yield for.', 'info');
+      return;
+    }
+    const existingTxIds = new Set(store.transactions.map((t) => t.id));
+    const plan = computeRoiSettlementPlan(store.investments, {
+      nowMs: Date.now(),
+      forceOneCycleForIds: new Set(activeInvestments.map((i) => i.id)),
+      existingTxIds,
+    });
+    if (plan.settledCount === 0) {
+      onNotify('All plans have completed their scheduled cycles.', 'info');
+      return;
+    }
+    setRejectionReasonInput('');
+    setPendingTxAction({
+      kind: 'settle-roi-all',
+      count: plan.settledCount,
+      totalYield: plan.totalYieldCredited,
+    });
+  };
+
+  const executeDistributeAllYields = async () => {
     if (activeInvestments.length === 0) {
       onNotify('No active investments to distribute yield for.', 'info');
       return;
@@ -915,7 +1010,7 @@ export function AdminConsoleShell({
 
     if (isCloudMode) {
       try {
-        await cloudSettleRoiPlan(plan, store.users);
+        await cloudAdminDistributeYields(activeInvestments.map((inv) => ({ inv })));
       } catch {
         onNotify('Failed to distribute batch yields in Cloud.', 'error');
         return;
@@ -940,14 +1035,61 @@ export function AdminConsoleShell({
     );
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const executeConfirmedAdminTxAction = async () => {
+    if (!pendingTxAction || txActionBusy) return;
+    const trimmedReason = rejectionReasonInput.trim();
+    if (pendingTxAction.kind === 'decline-withdrawal' && !trimmedReason) {
+      onNotify('Please enter or select a rejection reason before declining this withdrawal.', 'error');
+      return;
+    }
+    setTxActionBusy(true);
+    try {
+      switch (pendingTxAction.kind) {
+        case 'approve-deposit':
+          await executeApproveDeposit(pendingTxAction.tx);
+          break;
+        case 'decline-deposit':
+          await executeRejectDeposit(pendingTxAction.tx, trimmedReason || undefined);
+          break;
+        case 'approve-withdrawal':
+          await executeApproveWithdrawal(pendingTxAction.tx);
+          break;
+        case 'decline-withdrawal':
+          await executeDeclineWithdrawal(pendingTxAction.tx, trimmedReason);
+          break;
+        case 'settle-roi-single':
+          await executePayoutInvestmentYield(pendingTxAction.inv);
+          break;
+        case 'settle-roi-all':
+          await executeDistributeAllYields();
+          break;
+      }
+      setPendingTxAction(null);
+      setRejectionReasonInput('');
+    } finally {
+      setTxActionBusy(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     const updated: PlatformSettings = {
       ...settingsForm,
       platformName: settingsForm.platformName.trim() || 'AssetCrest',
       referralBonusPct: Math.max(0, Math.min(50, Number(settingsForm.referralBonusPct) || 0)),
+      transferEnabled: settingsForm.transferEnabled !== false,
       updatedAt: formatNowStamp(),
     };
+
+    if (isCloudMode) {
+      try {
+        await cloudAdminUpdatePlatformSettings(updated);
+      } catch (err: any) {
+        onNotify(err?.message || 'Failed to save platform settings to Cloud.', 'error');
+        return;
+      }
+    }
+
     updateAssetCrestStore((prev) => ({
       ...prev,
       platformSettings: updated,
@@ -956,9 +1098,11 @@ export function AdminConsoleShell({
         actorName: user.name,
         action: 'Updated Platform Settings',
         category: 'settings',
-        detail: `Auto-ROI: ${updated.autoRoiGlobalEnabled ? 'ON' : 'OFF'}, Regs: ${
-          updated.allowNewRegistrations ? 'Open' : 'Paused'
-        }, Ref Bonus: ${updated.referralBonusPct}%`,
+        detail: `Transfers: ${updated.transferEnabled ? 'ON' : 'OFF'}, Auto-ROI: ${
+          updated.autoRoiGlobalEnabled ? 'ON' : 'OFF'
+        }, Regs: ${updated.allowNewRegistrations ? 'Open' : 'Paused'}, Ref Bonus: ${
+          updated.referralBonusPct
+        }%`,
       }),
     }));
     onNotify('Platform settings saved.', 'success');
@@ -1066,7 +1210,7 @@ export function AdminConsoleShell({
     const symbol = walletSymbolInput.trim().toUpperCase();
     const network = walletNetworkInput.trim();
     const address = walletAddressInput.trim();
-    const label = walletLabelInput.trim() || `${cryptoName} (${network}) Wallet`;
+    const label = walletLabelInput.trim() || `${cryptoName} (${symbol}) — ${network}`;
     const minDep = Math.max(0, Number(walletMinDepositInput) || 0);
     const maxDep = Number(walletMaxDepositInput) || 0;
     const instructions = walletInstructionsInput.trim();
@@ -2449,7 +2593,7 @@ export function AdminConsoleShell({
                 </div>
                 <button
                   type="button"
-                  onClick={handleDistributeAllYields}
+                  onClick={requestDistributeAllYields}
                   className="bg-[#23446c] hover:bg-[#1c3657] text-white text-xs font-medium px-3.5 py-2 rounded inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <TrendingUp className="h-3.5 w-3.5" />
@@ -2532,7 +2676,7 @@ export function AdminConsoleShell({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => handlePayoutInvestmentYield(inv)}
+                                    onClick={() => requestPayoutInvestmentYield(inv)}
                                     className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded inline-flex items-center gap-1 cursor-pointer"
                                   >
                                     <CheckCircle2 className="h-3 w-3" />
@@ -2791,7 +2935,20 @@ export function AdminConsoleShell({
                           <tr key={tx.id}>
                             <td className="px-4 py-3 font-mono">{tx.id}</td>
                             <td className="px-4 py-3">{owner?.name || tx.userId}</td>
-                            <td className="px-4 py-3">{tx.method}</td>
+                            <td className="px-4 py-3">
+                              <p className="font-medium text-slate-800 dark:text-slate-100">{tx.method}</p>
+                              {tx.note && (
+                                <p
+                                  className={`text-[11px] max-w-xs break-words ${
+                                    tx.status === 'Cancelled' || tx.note.includes('Rejection Reason:')
+                                      ? 'text-rose-600 dark:text-rose-400 font-medium'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {tx.note}
+                                </p>
+                              )}
+                            </td>
                             <td className="px-4 py-3 font-mono tabular-nums font-bold">
                               ${tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                             </td>
@@ -2823,7 +2980,7 @@ export function AdminConsoleShell({
                                 <>
                                   <button
                                     type="button"
-                                    onClick={() => handleApproveDeposit(tx)}
+                                    onClick={() => requestApproveDeposit(tx)}
                                     className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                                   >
                                     <CheckCircle2 className="h-3 w-3" />
@@ -2831,7 +2988,7 @@ export function AdminConsoleShell({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => handleRejectDeposit(tx)}
+                                    onClick={() => requestDeclineDeposit(tx)}
                                     className="bg-rose-600 hover:bg-rose-700 text-white px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                                   >
                                     <XCircle className="h-3 w-3" />
@@ -3209,7 +3366,13 @@ export function AdminConsoleShell({
                             <td className="px-4 py-3">
                               <p className="font-medium text-slate-800 dark:text-slate-100">{tx.method}</p>
                               {tx.note && (
-                                <p className="text-[11px] font-mono text-slate-500 truncate max-w-xs">
+                                <p
+                                  className={`text-[11px] max-w-xs break-words ${
+                                    tx.status === 'Cancelled' || tx.note.includes('Rejection Reason:')
+                                      ? 'text-rose-600 dark:text-rose-400 font-medium'
+                                      : 'font-mono text-slate-500 truncate'
+                                  }`}
+                                >
                                   {tx.note}
                                 </p>
                               )}
@@ -3235,7 +3398,7 @@ export function AdminConsoleShell({
                                 <>
                                   <button
                                     type="button"
-                                    onClick={() => handleApproveWithdrawal(tx)}
+                                    onClick={() => requestApproveWithdrawal(tx)}
                                     className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                                   >
                                     <CheckCircle2 className="h-3 w-3" />
@@ -3243,7 +3406,7 @@ export function AdminConsoleShell({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => handleDeclineWithdrawal(tx)}
+                                    onClick={() => requestDeclineWithdrawal(tx)}
                                     className="bg-rose-600 hover:bg-rose-700 text-white px-2.5 py-1 rounded inline-flex items-center gap-1 cursor-pointer"
                                   >
                                     <XCircle className="h-3 w-3" />
@@ -3356,7 +3519,13 @@ export function AdminConsoleShell({
                             <td className="px-4 py-3">
                               <p>{tx.method}</p>
                               {tx.note && (
-                                <p className="text-[11px] text-slate-500 truncate max-w-xs">
+                                <p
+                                  className={`text-[11px] max-w-xs break-words ${
+                                    tx.status === 'Cancelled' || tx.note.includes('Rejection Reason:')
+                                      ? 'text-rose-600 dark:text-rose-400 font-medium'
+                                      : 'text-slate-500 truncate'
+                                  }`}
+                                >
                                   {tx.note}
                                 </p>
                               )}
@@ -3600,6 +3769,25 @@ export function AdminConsoleShell({
                       checked={settingsForm.allowNewRegistrations}
                       onChange={(e) =>
                         setSettingsForm((p) => ({ ...p, allowNewRegistrations: e.target.checked }))
+                      }
+                      className="h-4 w-4 accent-[#23446c]"
+                    />
+                  </label>
+
+                  <label className="p-3 rounded border border-slate-200 dark:border-slate-700 flex items-center justify-between cursor-pointer sm:col-span-2">
+                    <div>
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">
+                        Enable Transfer of Funds
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Allow investors to send user-to-user internal USD transfers
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.transferEnabled !== false}
+                      onChange={(e) =>
+                        setSettingsForm((p) => ({ ...p, transferEnabled: e.target.checked }))
                       }
                       className="h-4 w-4 accent-[#23446c]"
                     />
@@ -4546,6 +4734,162 @@ export function AdminConsoleShell({
                     Close
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {pendingTxAction && (() => {
+        const isRejectWithdrawal = pendingTxAction.kind === 'decline-withdrawal';
+        const isRejectDeposit = pendingTxAction.kind === 'decline-deposit';
+        const isRejectAction = isRejectWithdrawal || isRejectDeposit;
+        const quickReasons = isRejectWithdrawal
+          ? [
+              'Incorrect destination wallet address',
+              'Network / asset mismatch',
+              'Verification or compliance hold',
+              'Duplicate withdrawal request',
+            ]
+          : [
+              'Receipt unreadable or unverified',
+              'Amount does not match transfer',
+              'Incorrect network used',
+              'Duplicate submission',
+            ];
+
+        let title = 'Confirm Action';
+        let question = '';
+        let confirmLabel = 'Yes, Confirm';
+        let confirmClass = 'bg-[#23446c] hover:bg-[#1c3657] text-white';
+
+        if (pendingTxAction.kind === 'approve-deposit') {
+          title = 'Confirm Deposit Approval';
+          question = `Are you sure you want to approve deposit ${pendingTxAction.tx.id} ($${pendingTxAction.tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}) for ${pendingTxAction.ownerName}?`;
+          confirmLabel = 'Yes, Credit Deposit';
+          confirmClass = 'bg-emerald-600 hover:bg-emerald-700 text-white';
+        } else if (pendingTxAction.kind === 'decline-deposit') {
+          title = 'Confirm Deposit Decline';
+          question = `Are you sure you want to decline deposit ${pendingTxAction.tx.id} ($${pendingTxAction.tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}) from ${pendingTxAction.ownerName}?`;
+          confirmLabel = 'Yes, Decline Deposit';
+          confirmClass = 'bg-rose-600 hover:bg-rose-700 text-white';
+        } else if (pendingTxAction.kind === 'approve-withdrawal') {
+          title = 'Confirm Withdrawal Approval';
+          question = `Are you sure you want to approve withdrawal ${pendingTxAction.tx.id} ($${pendingTxAction.tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}) for ${pendingTxAction.ownerName}?`;
+          confirmLabel = 'Yes, Approve Withdrawal';
+          confirmClass = 'bg-emerald-600 hover:bg-emerald-700 text-white';
+        } else if (pendingTxAction.kind === 'decline-withdrawal') {
+          title = 'Reject Withdrawal & Refund Balance';
+          question = `Are you sure you want to reject withdrawal ${pendingTxAction.tx.id} ($${pendingTxAction.tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}) and refund the funds to ${pendingTxAction.ownerName}?`;
+          confirmLabel = 'Yes, Reject & Refund';
+          confirmClass = 'bg-rose-600 hover:bg-rose-700 text-white';
+        } else if (pendingTxAction.kind === 'settle-roi-single') {
+          title = 'Confirm Single ROI Cycle Settlement';
+          question = `Are you sure you want to settle +$${pendingTxAction.dailyYield.toLocaleString('en-US', { minimumFractionDigits: 2 })} ROI for ${pendingTxAction.ownerName}'s ${pendingTxAction.inv.planName} plan?`;
+          confirmLabel = 'Yes, Settle Cycle';
+          confirmClass = 'bg-emerald-600 hover:bg-emerald-700 text-white';
+        } else if (pendingTxAction.kind === 'settle-roi-all') {
+          title = 'Confirm Batch ROI Settlement';
+          question = `Are you sure you want to advance and settle +$${pendingTxAction.totalYield.toLocaleString('en-US', { minimumFractionDigits: 2 })} across ${pendingTxAction.count} active investment plan(s)?`;
+          confirmLabel = 'Yes, Settle All Plans';
+          confirmClass = 'bg-[#23446c] hover:bg-[#1c3657] text-white';
+        }
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-confirm-tx-title"
+            className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          >
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+              <div>
+                <h3 id="admin-confirm-tx-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  {title}
+                </h3>
+                <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                  {question}
+                </p>
+              </div>
+
+              {(pendingTxAction.kind === 'approve-deposit' ||
+                pendingTxAction.kind === 'decline-deposit' ||
+                pendingTxAction.kind === 'approve-withdrawal' ||
+                pendingTxAction.kind === 'decline-withdrawal') && (
+                <div className="p-3 rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Investor</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-100">
+                      {pendingTxAction.ownerName}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Method</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-200">
+                      {pendingTxAction.tx.method}
+                    </span>
+                  </div>
+                  {pendingTxAction.tx.note && (
+                    <p className="text-[11px] font-mono text-slate-500 break-words pt-1">
+                      {pendingTxAction.tx.note}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {isRejectAction && (
+                <div className="space-y-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200">
+                    {isRejectWithdrawal
+                      ? 'Rejection Reason (Required — sent to investor email & shown in history)'
+                      : 'Rejection Reason (Optional — sent to investor email & shown in history)'}
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {quickReasons.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setRejectionReasonInput(preset)}
+                        className={`px-2 py-1 rounded text-[11px] border cursor-pointer transition ${
+                          rejectionReasonInput === preset
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={rejectionReasonInput}
+                    onChange={(e) => setRejectionReasonInput(e.target.value)}
+                    placeholder="Enter clear rejection reason..."
+                    className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-800 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={txActionBusy}
+                  onClick={() => {
+                    setPendingTxAction(null);
+                    setRejectionReasonInput('');
+                  }}
+                  className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={txActionBusy}
+                  onClick={() => void executeConfirmedAdminTxAction()}
+                  className={`px-4 py-2 rounded font-semibold cursor-pointer disabled:opacity-50 ${confirmClass}`}
+                >
+                  {txActionBusy ? 'Processing...' : confirmLabel}
+                </button>
               </div>
             </div>
           </div>

@@ -261,6 +261,29 @@ export async function ensureAutomationSchemaAndSeed(): Promise<void> {
       }
     }
 
+    // Upgrade withdrawal.declined and deposit.declined templates once if missing rejection reason variable
+    for (const evKey of ['withdrawal.declined', 'deposit.declined'] as const) {
+      const stockTpl = DEFAULT_EMAIL_TEMPLATES.find((tpl) => tpl.eventKey === evKey);
+      if (!stockTpl) continue;
+      const [existingDecline] = await db
+        .select({ id: emailTemplates.id, htmlBody: emailTemplates.htmlBody })
+        .from(emailTemplates)
+        .where(eq(emailTemplates.eventKey, evKey))
+        .limit(1);
+      const tokenNeeded = evKey === 'withdrawal.declined' ? '{{reason}}' : '{{note}}';
+      if (existingDecline && !existingDecline.htmlBody.includes(tokenNeeded)) {
+        await db
+          .update(emailTemplates)
+          .set({
+            htmlBody: stockTpl.htmlBody,
+            textBody: stockTpl.textBody,
+            variables: stockTpl.variables,
+            updatedAt: new Date(),
+          })
+          .where(eq(emailTemplates.id, existingDecline.id));
+      }
+    }
+
     const existingSettings = await db
       .select({ id: emailDeliverySettings.id })
       .from(emailDeliverySettings)

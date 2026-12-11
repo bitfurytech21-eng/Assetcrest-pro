@@ -15,9 +15,9 @@ import {
   declineDepositInNeon,
   declineWithdrawalInNeon,
   deleteCryptoWalletInNeon,
-  distributeYieldsInNeon,
   executeSwapInNeon,
   getAdminSetupStatus,
+  getPlatformSettingsInNeon,
   getSyncedStateForUser,
   getTransactionByIdInNeon,
   getTransferRequestByIdInNeon,
@@ -29,17 +29,16 @@ import {
   registerUserInNeon,
   saveCryptoWalletInNeon,
   sendTransferInNeon,
-  settleRoiPlanInNeon,
+  settleDueRoiAuthoritativeInNeon,
   submitDepositInNeon,
   submitKycInNeon,
   submitWithdrawalInNeon,
   toggleInvestmentSettingsInNeon,
   toggleUserStatusInNeon,
   updateAvatarInNeon,
+  updatePlatformSettingsInNeon,
   updateProfileAndJointInNeon,
   type RepoCryptoWallet,
-  type RepoInvestment,
-  type RepoTransaction,
 } from '../db/neonRepo.ts';
 import {
   appendAutomationDeliveryLog,
@@ -440,6 +439,12 @@ export function createNeonApiRouter(): Router {
 
   router.get('/neon/transfer/lookup', requireAuth, async (req: AuthRequest, res) => {
     try {
+      const settings = await getPlatformSettingsInNeon();
+      if (!settings.transferEnabled) {
+        return res.status(403).json({
+          error: 'User-to-user fund transfers are currently disabled by Platform Administration.',
+        });
+      }
       const refCode = String(req.query.refCode || '');
       const entry = await lookupTransferRecipientInNeon(refCode);
       res.json({ recipient: entry });
@@ -451,6 +456,12 @@ export function createNeonApiRouter(): Router {
   router.post('/neon/transfer/send', requireAuth, async (req: AuthRequest, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+      const settings = await getPlatformSettingsInNeon();
+      if (!settings.transferEnabled) {
+        return res.status(403).json({
+          error: 'User-to-user fund transfers are currently disabled by Platform Administration.',
+        });
+      }
       const body = parseJsonBody<{
         toRefCode?: string;
         amount?: number;
@@ -461,12 +472,40 @@ export function createNeonApiRouter(): Router {
       if (!Number.isFinite(amount) || amount <= 0) {
         return res.status(400).json({ error: 'Transfer amount must be positive.' });
       }
+      const toRefCode = String(body.toRefCode || '').trim();
+      const recipientEntry = await lookupTransferRecipientInNeon(toRefCode);
       const id = await sendTransferInNeon({
         fromUserId: req.user.id,
-        toRefCode: String(body.toRefCode || ''),
+        toRefCode,
         amount,
         note: body.note ? String(body.note) : undefined,
       });
+
+      const senderAfter = await getUserPublicByIdInNeon(req.user.id);
+      void dispatchPortalAutomation({
+        eventKey: 'transfer.sent',
+        recipientEmail: senderAfter?.email || req.user.email,
+        variables: {
+          name: senderAfter?.name || req.user.name,
+          email: senderAfter?.email || req.user.email,
+          toName: recipientEntry?.displayName || toRefCode,
+          toRefCode: recipientEntry?.referralCode || toRefCode.toUpperCase(),
+          transferId: id,
+          amount: amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+          note: body.note ? String(body.note).trim() : 'Internal wallet transfer',
+          newBalance: (senderAfter?.accountBalance ?? 0).toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          }),
+        },
+        webhookData: {
+          transferId: id,
+          fromUid: req.user.id,
+          toRefCode: recipientEntry?.referralCode || toRefCode,
+          amount,
+        },
+      });
+
       res.status(201).json({ id });
     } catch (err) {
       sendError(res, err, 400);
@@ -563,6 +602,31 @@ export function createNeonApiRouter(): Router {
         fromAmount,
         prices,
       });
+
+      const owner = await getUserPublicByIdInNeon(req.user.id);
+      void dispatchPortalAutomation({
+        eventKey: 'swap.completed',
+        recipientEmail: owner?.email || req.user.email,
+        variables: {
+          name: owner?.name || req.user.name,
+          email: owner?.email || req.user.email,
+          txId: result.id,
+          fromSymbol,
+          toSymbol,
+          fromAmount: fromAmount.toLocaleString('en-US', { maximumFractionDigits: 6 }),
+          toAmount: result.toAmount.toLocaleString('en-US', { maximumFractionDigits: 6 }),
+        },
+        webhookData: {
+          txId: result.id,
+          userId: req.user.id,
+          fromSymbol,
+          toSymbol,
+          fromAmount,
+          toAmount: result.toAmount,
+          usdAmount: result.usdAmount,
+        },
+      });
+
       res.status(201).json(result);
     } catch (err) {
       sendError(res, err, 400);
@@ -682,46 +746,41 @@ export function createNeonApiRouter(): Router {
   router.post('/neon/roi/settle', requireAuth, async (req: AuthRequest, res) => {
     try {
       if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-      // Client-submitted balances, profit deltas and transaction rows are not authoritative.
-      // Disable this legacy settlement endpoint in production until ROI is calculated server-side.
-      if (process.env.NODE_ENV === 'production') {
-        return res.status(503).json({
-          error: 'Investment yield settlement is temporarily unavailable while server-side calculation is being implemented.',
-        });
-      }
       const body = parseJsonBody<{
-        investmentUpdates?: Array<{ investment: RepoInvestment }>;
-        transactions?: RepoTransaction[];
-        userDeltas?: Record<string, { balanceDelta: number; profitDelta: number }>;
+        forceOneCycleForIds?: string[];
       }>(req);
 
-      const invUpdates = Array.isArray(body.investmentUpdates) ? body.investmentUpdates : [];
-      const userDeltas = body.userDeltas && typeof body.userDeltas === 'object' ? body.userDeltas : {};
-      const result = await settleRoiPlanInNeon({
+      const isAdmin = req.user.role === 'admin';
+      const forceIds =
+        isAdmin && Array.isArray(body.forceOneCycleForIds)
+          ? body.forceOneCycleForIds.map((id) => String(id)).filter(Boolean)
+          : undefined;
+
+      const result = await settleDueRoiAuthoritativeInNeon({
         requesterId: req.user.id,
-        isAdmin: req.user.role === 'admin',
-        investmentUpdates: invUpdates,
-        transactions: Array.isArray(body.transactions) ? body.transactions : [],
-        userDeltas,
+        isAdmin,
+        onlyUserId: isAdmin ? undefined : req.user.id,
+        forceOneCycleForIds: forceIds,
+        bypassGlobalPause: Boolean(isAdmin && forceIds && forceIds.length > 0),
       });
 
       if (result.settledCount > 0) {
-        for (const [uid, delta] of Object.entries(userDeltas)) {
-          if (req.user.role !== 'admin' && uid !== req.user.id) continue;
-          if (!delta || delta.profitDelta <= 0) continue;
+        for (const [uid, info] of Object.entries(result.userSummary)) {
+          if (!isAdmin && uid !== req.user.id) continue;
+          if (!info || info.profitDelta <= 0) continue;
           const targetUser = await getUserPublicByIdInNeon(uid);
           if (!targetUser) continue;
-          const planCount = invUpdates.filter((u) => u.investment.userId === uid).length || 1;
           void dispatchPortalAutomation({
             eventKey: 'roi.settled',
             recipientEmail: targetUser.email,
             variables: {
               name: targetUser.name,
-              amount: Number(delta.profitDelta).toLocaleString('en-US', {
+              email: targetUser.email,
+              amount: Number(info.profitDelta).toLocaleString('en-US', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               }),
-              planCount,
+              planCount: info.planCount || 1,
               newBalance: targetUser.accountBalance.toLocaleString('en-US', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
@@ -729,9 +788,9 @@ export function createNeonApiRouter(): Router {
             },
             webhookData: {
               userId: uid,
-              profitDelta: delta.profitDelta,
-              balanceDelta: delta.balanceDelta,
-              planCount,
+              profitDelta: info.profitDelta,
+              balanceDelta: info.balanceDelta,
+              planCount: info.planCount,
             },
           });
         }
@@ -769,16 +828,33 @@ export function createNeonApiRouter(): Router {
       if (!body.displayName || !String(body.displayName).trim()) {
         return res.status(400).json({ error: 'Display name is required.' });
       }
+      const nextAccountType = body.accountType === 'Joint' ? 'Joint' : 'Individual';
       await updateProfileAndJointInNeon({
         userId: req.user.id,
         email: req.user.email,
         displayName: String(body.displayName),
-        accountType: body.accountType === 'Joint' ? 'Joint' : 'Individual',
+        accountType: nextAccountType,
         coOwnerName: body.coOwnerName ? String(body.coOwnerName) : undefined,
         coOwnerEmail: body.coOwnerEmail ? String(body.coOwnerEmail) : undefined,
         relationship: body.relationship ? String(body.relationship) : undefined,
         authorizationMode: body.authorizationMode === 'Dual Notice' ? 'Dual Notice' : 'Either Owner',
       });
+
+      void dispatchPortalAutomation({
+        eventKey: 'profile.updated',
+        recipientEmail: req.user.email,
+        variables: {
+          name: String(body.displayName).trim(),
+          email: req.user.email,
+          accountType: nextAccountType,
+        },
+        webhookData: {
+          userId: req.user.id,
+          displayName: String(body.displayName).trim(),
+          accountType: nextAccountType,
+        },
+      });
+
       res.json({ ok: true });
     } catch (err) {
       sendError(res, err, 400);
@@ -1029,7 +1105,9 @@ export function createNeonApiRouter(): Router {
   router.post('/neon/admin/deposits/:txId/decline', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
       const txId = String(req.params.txId);
-      await declineDepositInNeon(txId);
+      const body = parseJsonBody<{ reason?: string }>(req);
+      const cleanReason = body.reason ? String(body.reason).trim().slice(0, 220) : '';
+      await declineDepositInNeon(txId, cleanReason);
 
       const tx = await getTransactionByIdInNeon(txId);
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
@@ -1039,16 +1117,18 @@ export function createNeonApiRouter(): Router {
           recipientEmail: owner.email,
           variables: {
             name: owner.name,
+            email: owner.email,
             txId: tx.id,
             amount: tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
             method: tx.method,
-            note: tx.note || 'Verification could not be matched on-chain.',
+            note: cleanReason || tx.note || 'Verification could not be matched on-chain.',
           },
           webhookData: {
             txId: tx.id,
             userId: owner.id,
             amount: tx.amount,
             method: tx.method,
+            reason: cleanReason || undefined,
             status: 'Cancelled',
           },
         });
@@ -1074,10 +1154,12 @@ export function createNeonApiRouter(): Router {
           recipientEmail: owner.email,
           variables: {
             name: owner.name,
+            email: owner.email,
             txId: tx.id,
             amount: tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
             method: tx.method,
             destination,
+            note: tx.note || destination,
           },
           webhookData: {
             txId: tx.id,
@@ -1099,19 +1181,24 @@ export function createNeonApiRouter(): Router {
   router.post('/neon/admin/withdrawals/:txId/decline', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
       const txId = String(req.params.txId);
-      await declineWithdrawalInNeon(txId);
+      const body = parseJsonBody<{ reason?: string }>(req);
+      const cleanReason = body.reason ? String(body.reason).trim().slice(0, 220) : '';
+      await declineWithdrawalInNeon(txId, cleanReason);
 
       const tx = await getTransactionByIdInNeon(txId);
       const owner = tx ? await getUserPublicByIdInNeon(tx.userId) : null;
       if (tx && owner) {
+        const reasonDisplay = cleanReason || 'Declined during administrative review';
         void dispatchPortalAutomation({
           eventKey: 'withdrawal.declined',
           recipientEmail: owner.email,
           variables: {
             name: owner.name,
+            email: owner.email,
             txId: tx.id,
             amount: tx.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
             method: tx.method,
+            reason: reasonDisplay,
             newBalance: owner.accountBalance.toLocaleString('en-US', {
               minimumFractionDigits: 2,
               maximumFractionDigits: 2,
@@ -1122,6 +1209,7 @@ export function createNeonApiRouter(): Router {
             userId: owner.id,
             amount: tx.amount,
             method: tx.method,
+            reason: reasonDisplay,
             newBalance: owner.accountBalance,
             status: 'Cancelled',
           },
@@ -1136,20 +1224,30 @@ export function createNeonApiRouter(): Router {
 
   router.post('/neon/admin/yields/distribute', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
-      const body = parseJsonBody<{ payouts?: Array<{ inv: RepoInvestment; yieldAmt: number }> }>(req);
-      const payouts = Array.isArray(body.payouts) ? body.payouts : [];
-      const count = await distributeYieldsInNeon(payouts);
+      if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+      const body = parseJsonBody<{
+        forceOneCycleForIds?: string[];
+        payouts?: Array<{ inv?: { id?: string } }>;
+      }>(req);
 
-      if (count > 0) {
-        const totalsByUser = new Map<string, { total: number; plans: number }>();
-        for (const p of payouts) {
-          const cur = totalsByUser.get(p.inv.userId) || { total: 0, plans: 0 };
-          cur.total += Number(p.yieldAmt || 0);
-          cur.plans += 1;
-          totalsByUser.set(p.inv.userId, cur);
-        }
-        for (const [uid, info] of totalsByUser.entries()) {
-          if (info.total <= 0) continue;
+      const explicitIds = Array.isArray(body.forceOneCycleForIds)
+        ? body.forceOneCycleForIds.map((id) => String(id)).filter(Boolean)
+        : [];
+      const legacyIds = Array.isArray(body.payouts)
+        ? body.payouts.map((p) => String(p?.inv?.id || '')).filter(Boolean)
+        : [];
+      const forceIds = Array.from(new Set([...explicitIds, ...legacyIds]));
+
+      const result = await settleDueRoiAuthoritativeInNeon({
+        requesterId: req.user.id,
+        isAdmin: true,
+        forceOneCycleForIds: forceIds,
+        bypassGlobalPause: true,
+      });
+
+      if (result.settledCount > 0) {
+        for (const [uid, info] of Object.entries(result.userSummary)) {
+          if (!info || info.profitDelta <= 0) continue;
           const targetUser = await getUserPublicByIdInNeon(uid);
           if (!targetUser) continue;
           void dispatchPortalAutomation({
@@ -1157,11 +1255,12 @@ export function createNeonApiRouter(): Router {
             recipientEmail: targetUser.email,
             variables: {
               name: targetUser.name,
-              amount: info.total.toLocaleString('en-US', {
+              email: targetUser.email,
+              amount: info.profitDelta.toLocaleString('en-US', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               }),
-              planCount: info.plans,
+              planCount: info.planCount || 1,
               newBalance: targetUser.accountBalance.toLocaleString('en-US', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
@@ -1169,14 +1268,15 @@ export function createNeonApiRouter(): Router {
             },
             webhookData: {
               userId: uid,
-              totalYield: info.total,
-              planCount: info.plans,
+              totalYield: info.profitDelta,
+              balanceDelta: info.balanceDelta,
+              planCount: info.planCount,
             },
           });
         }
       }
 
-      res.json({ count });
+      res.json({ count: result.settledCount, ...result });
     } catch (err) {
       sendError(res, err, 400);
     }
@@ -1184,9 +1284,28 @@ export function createNeonApiRouter(): Router {
 
   router.patch('/neon/admin/users/:userId/status', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
+      const targetUserId = String(req.params.userId);
       const body = parseJsonBody<{ accountStatus?: 'Active' | 'Blocked' }>(req);
       const status = body.accountStatus === 'Blocked' ? 'Blocked' : 'Active';
-      await toggleUserStatusInNeon(String(req.params.userId), status);
+      await toggleUserStatusInNeon(targetUserId, status);
+
+      const targetUser = await getUserPublicByIdInNeon(targetUserId);
+      if (targetUser) {
+        void dispatchPortalAutomation({
+          eventKey: 'user.status_changed',
+          recipientEmail: targetUser.email,
+          variables: {
+            name: targetUser.name,
+            email: targetUser.email,
+            newStatus: status,
+          },
+          webhookData: {
+            userId: targetUser.id,
+            accountStatus: status,
+          },
+        });
+      }
+
       res.json({ ok: true });
     } catch (err) {
       sendError(res, err, 400);
@@ -1195,6 +1314,7 @@ export function createNeonApiRouter(): Router {
 
   router.post('/neon/admin/users/:userId/funds', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     try {
+      const targetUserId = String(req.params.userId);
       const body = parseJsonBody<{
         accountBalance?: number;
         totalProfit?: number;
@@ -1202,14 +1322,70 @@ export function createNeonApiRouter(): Router {
         note?: string;
       }>(req);
 
+      const nextBalance = Math.max(0, Number(body.accountBalance) || 0);
+      const nextProfit = Math.max(0, Number(body.totalProfit) || 0);
+      const nextBonus = Math.max(0, Number(body.bonus) || 0);
+      const note = body.note ? String(body.note).trim() : 'Administrative ledger update';
+
       await adjustUserFundsInNeon({
-        targetUserId: String(req.params.userId),
-        accountBalance: Math.max(0, Number(body.accountBalance) || 0),
-        totalProfit: Math.max(0, Number(body.totalProfit) || 0),
-        bonus: Math.max(0, Number(body.bonus) || 0),
-        note: body.note ? String(body.note) : undefined,
+        targetUserId,
+        accountBalance: nextBalance,
+        totalProfit: nextProfit,
+        bonus: nextBonus,
+        note,
       });
+
+      const targetUser = await getUserPublicByIdInNeon(targetUserId);
+      if (targetUser) {
+        void dispatchPortalAutomation({
+          eventKey: 'balance.adjusted',
+          recipientEmail: targetUser.email,
+          variables: {
+            name: targetUser.name,
+            email: targetUser.email,
+            newBalance: nextBalance.toLocaleString('en-US', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            }),
+            totalProfit: nextProfit.toLocaleString('en-US', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            }),
+            bonus: nextBonus.toLocaleString('en-US', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            }),
+            note,
+          },
+          webhookData: {
+            userId: targetUser.id,
+            accountBalance: nextBalance,
+            totalProfit: nextProfit,
+            bonus: nextBonus,
+            note,
+          },
+        });
+      }
+
       res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  router.put('/neon/admin/settings', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const body = parseJsonBody<{
+        platformName?: string;
+        welcomeQuote?: string;
+        referralBonusPct?: number;
+        autoRoiGlobalEnabled?: boolean;
+        allowNewRegistrations?: boolean;
+        transferEnabled?: boolean;
+        maintenanceNotice?: string;
+      }>(req);
+      const settings = await updatePlatformSettingsInNeon(body);
+      res.json({ settings });
     } catch (err) {
       sendError(res, err, 400);
     }

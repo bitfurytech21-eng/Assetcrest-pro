@@ -7,6 +7,7 @@ import {
   CryptoWalletRecord,
   KycStatus,
   KycSubmission,
+  PlatformSettings,
   VisitorLocationLog,
   ContactTicket,
   TransactionRecord,
@@ -47,6 +48,7 @@ export interface NeonSyncState {
   locationLogs: VisitorLocationLog[];
   incomingTransfers: CloudTransferRequest[];
   cryptoWallets: CryptoWalletRecord[];
+  platformSettings: PlatformSettings | null;
   isAdmin: boolean;
   loading: boolean;
   isNewUserWelcome: boolean;
@@ -63,6 +65,7 @@ const EMPTY_SYNC_STATE: NeonSyncState = {
   locationLogs: [],
   incomingTransfers: [],
   cryptoWallets: [],
+  platformSettings: null,
   isAdmin: false,
   loading: true,
   isNewUserWelcome: false,
@@ -144,6 +147,7 @@ export async function refreshNeonSync(): Promise<void> {
         locationLogs: VisitorLocationLog[];
         incomingTransfers: CloudTransferRequest[];
         cryptoWallets: CryptoWalletRecord[];
+        platformSettings?: PlatformSettings;
         isAdmin: boolean;
       }>('/api/neon/sync');
 
@@ -158,6 +162,7 @@ export async function refreshNeonSync(): Promise<void> {
         locationLogs: Array.isArray(data.locationLogs) ? data.locationLogs : [],
         incomingTransfers: Array.isArray(data.incomingTransfers) ? data.incomingTransfers : [],
         cryptoWallets: Array.isArray(data.cryptoWallets) ? data.cryptoWallets : [],
+        platformSettings: data.platformSettings ?? null,
         isAdmin: Boolean(data.isAdmin),
         loading: false,
       });
@@ -331,11 +336,24 @@ export function useNeonCloudSync() {
       if (currentState.cloudUser) {
         void refreshNeonSync();
       }
-    }, 12000);
+    }, 15000);
+
+    const handleResumeSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (currentState.cloudUser) {
+        void refreshNeonSync();
+      }
+    };
+    window.addEventListener('focus', handleResumeSync);
+    window.addEventListener('online', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
 
     return () => {
       stateListeners.delete(listener);
       window.clearInterval(interval);
+      window.removeEventListener('focus', handleResumeSync);
+      window.removeEventListener('online', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
     };
   }, []);
 
@@ -549,9 +567,13 @@ export async function cloudAdminApproveDeposit(
   await refreshNeonSync();
 }
 
-export async function cloudAdminDeclineDeposit(tx: TransactionRecord): Promise<void> {
+export async function cloudAdminDeclineDeposit(
+  tx: TransactionRecord,
+  reason?: string
+): Promise<void> {
   await apiRequest(`/api/neon/admin/deposits/${encodeURIComponent(tx.id)}/decline`, {
     method: 'POST',
+    body: reason ? { reason } : {},
   });
   await refreshNeonSync();
 }
@@ -565,23 +587,37 @@ export async function cloudAdminApproveWithdrawal(tx: TransactionRecord): Promis
 
 export async function cloudAdminDeclineWithdrawal(
   tx: TransactionRecord,
-  _targetUser?: UserAccount
+  _targetUser?: UserAccount,
+  reason?: string
 ): Promise<void> {
   await apiRequest(`/api/neon/admin/withdrawals/${encodeURIComponent(tx.id)}/decline`, {
     method: 'POST',
+    body: reason ? { reason } : {},
   });
   await refreshNeonSync();
 }
 
 export async function cloudAdminDistributeYields(
-  payouts: { inv: ActiveInvestment; yieldAmt: number }[]
+  payouts: { inv: ActiveInvestment; yieldAmt?: number }[]
 ): Promise<number> {
+  const forceOneCycleForIds = payouts.map((p) => p.inv.id).filter(Boolean);
   const res = await apiRequest<{ count: number }>('/api/neon/admin/yields/distribute', {
     method: 'POST',
-    body: { payouts },
+    body: { forceOneCycleForIds },
   });
   await refreshNeonSync();
   return res.count;
+}
+
+export async function cloudAdminUpdatePlatformSettings(
+  patch: Partial<PlatformSettings>
+): Promise<PlatformSettings> {
+  const res = await apiRequest<{ settings: PlatformSettings }>('/api/neon/admin/settings', {
+    method: 'PUT',
+    body: patch,
+  });
+  await refreshNeonSync();
+  return res.settings;
 }
 
 export async function cloudToggleInvestmentSettings(
@@ -603,16 +639,16 @@ export async function cloudToggleInvestmentSettings(
 export async function cloudSettleRoiPlan(
   plan: RoiSettlementPlan,
   _users: UserAccount[],
-  options?: { silentOnPermissionError?: boolean }
+  options?: { silentOnPermissionError?: boolean; forceOneCycleForIds?: string[] }
 ): Promise<{ settledCount: number; permissionRestricted?: boolean }> {
-  if (plan.investmentUpdates.length === 0) return { settledCount: 0 };
+  const hasWork =
+    plan.investmentUpdates.length > 0 || (options?.forceOneCycleForIds?.length ?? 0) > 0;
+  if (!hasWork) return { settledCount: 0 };
   try {
     const res = await apiRequest<{ settledCount: number }>('/api/neon/roi/settle', {
       method: 'POST',
       body: {
-        investmentUpdates: plan.investmentUpdates.map((u) => ({ investment: u.investment })),
-        transactions: plan.transactions,
-        userDeltas: plan.userDeltas,
+        forceOneCycleForIds: options?.forceOneCycleForIds,
       },
     });
     await refreshNeonSync();

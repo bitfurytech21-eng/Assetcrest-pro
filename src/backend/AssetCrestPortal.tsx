@@ -84,6 +84,8 @@ import {
   captureVisitorLocationForAdmin,
   CRYPTO_ASSETS,
   formatNowStamp,
+  formatWalletDisplayName,
+  formatWalletMethodLabel,
   InvestmentPlanConfig,
   nextRecordId,
   PageTab,
@@ -344,7 +346,7 @@ export default function AssetCrestPortal() {
           investmentPlans: store.investmentPlans,
           sessionLogs: store.sessionLogs,
           activityLogs: store.activityLogs,
-          platformSettings: store.platformSettings,
+          platformSettings: cloudSync.platformSettings || store.platformSettings,
           cryptoWallets:
             cloudSync.cryptoWallets.length > 0 ? cloudSync.cryptoWallets : store.cryptoWallets,
         }
@@ -542,11 +544,19 @@ export default function AssetCrestPortal() {
   const [proofStageVisible, setProofStageVisible] = useState(false);
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [addressCopied, setAddressCopied] = useState(false);
+  const [pendingDepositConfirm, setPendingDepositConfirm] = useState(false);
+  const [submittingDeposit, setSubmittingDeposit] = useState(false);
 
   // Withdraw State
   const [withdrawAmount, setWithdrawAmount] = useState('');
-  const [withdrawMethod, setWithdrawMethod] = useState('USDC (BEP20)');
+  const [withdrawMethod, setWithdrawMethod] = useState('');
   const [withdrawDestination, setWithdrawDestination] = useState('');
+  const [pendingWithdrawalConfirm, setPendingWithdrawalConfirm] = useState<{
+    method: string;
+    amount: number;
+    destination: string;
+  } | null>(null);
+  const [submittingWithdrawal, setSubmittingWithdrawal] = useState(false);
 
   // Transactions State
   const [txFilter, setTxFilter] = useState<'All' | 'Completed' | 'Pending' | 'Cancelled'>('All');
@@ -689,6 +699,33 @@ export default function AssetCrestPortal() {
   const userTransactions = effectiveStore.transactions.filter(
     (tx) => Boolean(activeUserId) && tx.userId === activeUserId
   );
+  const totalWithdrawal = userTransactions
+    .filter((tx) => tx.type === 'Withdrawal' && tx.status === 'Completed')
+    .reduce((acc, tx) => acc + tx.amount, 0);
+  const withdrawMethodOptions =
+    visibleDepositWallets.length > 0
+      ? visibleDepositWallets.map((w) => {
+          const displayName = formatWalletDisplayName(w);
+          const customLabel =
+            w.label &&
+            w.label.trim().toLowerCase() !== displayName.toLowerCase() &&
+            !w.label.toLowerCase().includes(w.network.toLowerCase())
+              ? ` — ${w.label.trim()}`
+              : '';
+          return {
+            id: w.id,
+            value: formatWalletMethodLabel(w),
+            display: `${displayName} · ${w.network}${customLabel}`,
+          };
+        })
+      : CRYPTO_ASSETS.filter((a) => a.symbol !== 'USD').map((a) => ({
+          id: a.symbol,
+          value: `${a.name} (${a.symbol}) · ${a.network}`,
+          display: `${a.name} (${a.symbol}) · ${a.network}`,
+        }));
+  const activeWithdrawMethod = withdrawMethodOptions.some((opt) => opt.value === withdrawMethod)
+    ? withdrawMethod
+    : withdrawMethodOptions[0]?.value || 'USD Coin (USDC) · BEP20';
   const userInvestments = effectiveStore.investments.filter(
     (inv) => Boolean(activeUserId) && inv.userId === activeUserId
   );
@@ -830,7 +867,7 @@ export default function AssetCrestPortal() {
     }
     if (parsedDepositAmount < selectedWallet.minDeposit) {
       notify(
-        `Minimum deposit for ${selectedWallet.label} is $${selectedWallet.minDeposit.toLocaleString('en-US', {
+        `Minimum deposit for ${formatWalletDisplayName(selectedWallet)} (${selectedWallet.network}) is $${selectedWallet.minDeposit.toLocaleString('en-US', {
           minimumFractionDigits: 2,
         })}.`,
         'error'
@@ -839,7 +876,7 @@ export default function AssetCrestPortal() {
     }
     if (parsedDepositAmount > selectedWallet.maxDeposit) {
       notify(
-        `Maximum deposit for ${selectedWallet.label} is $${selectedWallet.maxDeposit.toLocaleString('en-US', {
+        `Maximum deposit for ${formatWalletDisplayName(selectedWallet)} (${selectedWallet.network}) is $${selectedWallet.maxDeposit.toLocaleString('en-US', {
           minimumFractionDigits: 2,
         })}.`,
         'error'
@@ -853,7 +890,7 @@ export default function AssetCrestPortal() {
 
   const handleCancelPayment = async () => {
     const methodLabel = selectedWallet
-      ? `${selectedWallet.label} (${selectedWallet.network})`
+      ? formatWalletMethodLabel(selectedWallet)
       : 'Crypto Deposit';
     if (parsedDepositAmount > 0) {
       if (isCloudMode) {
@@ -901,7 +938,7 @@ export default function AssetCrestPortal() {
     }
   };
 
-  const handleCompleteDeposit = async () => {
+  const handleRequestDepositConfirm = () => {
     if (!selectedWallet || selectedWallet.status !== 'Active') {
       notify('Selected payment wallet is no longer active.', 'error');
       return;
@@ -925,7 +962,23 @@ export default function AssetCrestPortal() {
       notify('File must be 6 MB or smaller.', 'error');
       return;
     }
+    setPendingDepositConfirm(true);
+  };
 
+  const handleCompleteDeposit = async () => {
+    if (submittingDeposit) return;
+    if (!selectedWallet || selectedWallet.status !== 'Active') {
+      setPendingDepositConfirm(false);
+      notify('Selected payment wallet is no longer active.', 'error');
+      return;
+    }
+    if (!proofFile) {
+      setPendingDepositConfirm(false);
+      notify('Please choose an image or PDF payment receipt first.', 'error');
+      return;
+    }
+
+    setSubmittingDeposit(true);
     let proofDataUrl = '';
     try {
       proofDataUrl = await readAndCompressFile(proofFile, 640, 225000);
@@ -934,22 +987,52 @@ export default function AssetCrestPortal() {
     }
 
     const amt = parsedDepositAmount;
-    const methodLabel = `${selectedWallet.label} (${selectedWallet.network})`;
-    const walletNote = `Asset: ${selectedWallet.cryptocurrency} (${selectedWallet.symbol}) | Network: ${selectedWallet.network} | Wallet: ${selectedWallet.address}`;
+    const methodLabel = formatWalletMethodLabel(selectedWallet);
+    const walletNote = `Asset: ${formatWalletDisplayName(selectedWallet)} | Network: ${selectedWallet.network} | Wallet: ${selectedWallet.address}`;
 
-    if (isCloudMode) {
-      try {
-        await cloudSubmitDeposit({
-          uid: activeUser.id,
+    try {
+      if (isCloudMode) {
+        try {
+          await cloudSubmitDeposit({
+            uid: activeUser.id,
+            method: methodLabel,
+            amount: amt,
+            status: 'Pending',
+            proofName: proofFile.name,
+            proofDataUrl,
+            note: walletNote,
+          });
+          updateAssetCrestStore((prev) => ({
+            ...prev,
+            activityLogs: appendActivityLog(prev, {
+              actorId: activeUser.id,
+              actorName: activeUser.name,
+              action: `Submitted ${methodLabel} deposit receipt`,
+              category: 'deposit',
+              detail: `$${amt.toFixed(2)}`,
+            }),
+          }));
+        } catch {
+          notify('Failed to submit deposit receipt to Cloud. Please try again.', 'error');
+          return;
+        }
+      } else {
+        const depositTx: TransactionRecord = {
+          id: nextRecordId('DEP'),
+          userId: activeUser.id,
+          type: 'Deposit',
           method: methodLabel,
           amount: amt,
           status: 'Pending',
+          date: formatNowStamp(),
+          note: walletNote,
           proofName: proofFile.name,
           proofDataUrl,
-          note: walletNote,
-        });
+        };
+
         updateAssetCrestStore((prev) => ({
           ...prev,
+          transactions: [depositTx, ...prev.transactions],
           activityLogs: appendActivityLog(prev, {
             actorId: activeUser.id,
             actorName: activeUser.name,
@@ -958,49 +1041,24 @@ export default function AssetCrestPortal() {
             detail: `$${amt.toFixed(2)}`,
           }),
         }));
-      } catch {
-        notify('Failed to submit deposit receipt to Cloud. Please try again.', 'error');
-        return;
       }
-    } else {
-      const depositTx: TransactionRecord = {
-        id: nextRecordId('DEP'),
-        userId: activeUser.id,
-        type: 'Deposit',
-        method: methodLabel,
-        amount: amt,
-        status: 'Pending',
-        date: formatNowStamp(),
-        note: walletNote,
-        proofName: proofFile.name,
-        proofDataUrl,
-      };
 
-      updateAssetCrestStore((prev) => ({
-        ...prev,
-        transactions: [depositTx, ...prev.transactions],
-        activityLogs: appendActivityLog(prev, {
-          actorId: activeUser.id,
-          actorName: activeUser.name,
-          action: `Submitted ${methodLabel} deposit receipt`,
-          category: 'deposit',
-          detail: `$${amt.toFixed(2)}`,
-        }),
-      }));
+      setPendingDepositConfirm(false);
+      setDepositStep('amount');
+      setDepositAmountInput('');
+      setProofStageVisible(false);
+      setProofFile(null);
+      setActiveTab('transactions');
+      notify(
+        `Receipt uploaded for $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })}. Pending Admin audit.`,
+        'success'
+      );
+    } finally {
+      setSubmittingDeposit(false);
     }
-
-    setDepositStep('amount');
-    setDepositAmountInput('');
-    setProofStageVisible(false);
-    setProofFile(null);
-    setActiveTab('transactions');
-    notify(
-      `Receipt uploaded for $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })}. Pending Admin audit.`,
-      'success'
-    );
   };
 
-  const handleWithdrawSubmit = async (e: React.FormEvent) => {
+  const handleWithdrawSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (activeUser.kycStatus !== 'Approved') {
       notify('Strict KYC Gate: Admin approval is required before withdrawing.', 'error');
@@ -1020,65 +1078,81 @@ export default function AssetCrestPortal() {
       return;
     }
 
-    if (isCloudMode) {
-      try {
-        await cloudSubmitWithdrawal({
-          uid: activeUser.id,
-          currentBalance: activeUser.accountBalance,
-          method: withdrawMethod,
+    setPendingWithdrawalConfirm({
+      method: activeWithdrawMethod,
+      amount: amt,
+      destination: withdrawDestination.trim(),
+    });
+  };
+
+  const executeConfirmedWithdrawal = async () => {
+    if (!pendingWithdrawalConfirm || submittingWithdrawal) return;
+    const { method, amount: amt, destination } = pendingWithdrawalConfirm;
+    setSubmittingWithdrawal(true);
+    try {
+      if (isCloudMode) {
+        try {
+          await cloudSubmitWithdrawal({
+            uid: activeUser.id,
+            currentBalance: activeUser.accountBalance,
+            method,
+            amount: amt,
+            destination,
+          });
+          updateAssetCrestStore((prev) => ({
+            ...prev,
+            activityLogs: appendActivityLog(prev, {
+              actorId: activeUser.id,
+              actorName: activeUser.name,
+              action: `Requested ${method} withdrawal`,
+              category: 'withdrawal',
+              detail: `$${amt.toFixed(2)}`,
+            }),
+          }));
+        } catch {
+          notify('Failed to submit withdrawal request to Cloud.', 'error');
+          return;
+        }
+      } else {
+        const wdrTx: TransactionRecord = {
+          id: nextRecordId('WDR'),
+          userId: activeUser.id,
+          type: 'Withdrawal',
+          method,
           amount: amt,
-          destination: withdrawDestination,
-        });
+          status: 'Pending',
+          date: formatNowStamp(),
+          note: `Destination: ${destination}`,
+        };
+
         updateAssetCrestStore((prev) => ({
           ...prev,
+          users: prev.users.map((u) =>
+            u.id === activeUser.id
+              ? { ...u, accountBalance: Number((u.accountBalance - amt).toFixed(2)) }
+              : u
+          ),
+          transactions: [wdrTx, ...prev.transactions],
           activityLogs: appendActivityLog(prev, {
             actorId: activeUser.id,
             actorName: activeUser.name,
-            action: `Requested ${withdrawMethod} withdrawal`,
+            action: `Requested ${method} withdrawal`,
             category: 'withdrawal',
             detail: `$${amt.toFixed(2)}`,
           }),
         }));
-      } catch {
-        notify('Failed to submit withdrawal request to Cloud.', 'error');
-        return;
       }
-    } else {
-      const wdrTx: TransactionRecord = {
-        id: nextRecordId('WDR'),
-        userId: activeUser.id,
-        type: 'Withdrawal',
-        method: withdrawMethod,
-        amount: amt,
-        status: 'Pending',
-        date: formatNowStamp(),
-        note: `Destination: ${withdrawDestination.trim()}`,
-      };
 
-      updateAssetCrestStore((prev) => ({
-        ...prev,
-        users: prev.users.map((u) =>
-          u.id === activeUser.id
-            ? { ...u, accountBalance: Number((u.accountBalance - amt).toFixed(2)) }
-            : u
-        ),
-        transactions: [wdrTx, ...prev.transactions],
-        activityLogs: appendActivityLog(prev, {
-          actorId: activeUser.id,
-          actorName: activeUser.name,
-          action: `Requested ${withdrawMethod} withdrawal`,
-          category: 'withdrawal',
-          detail: `$${amt.toFixed(2)}`,
-        }),
-      }));
+      setPendingWithdrawalConfirm(null);
+      setWithdrawAmount('');
+      setWithdrawDestination('');
+      notify(
+        `Withdrawal request for $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })} submitted.`,
+        'success'
+      );
+    } finally {
+      setSubmittingWithdrawal(false);
     }
-
-    setWithdrawAmount('');
-    setWithdrawDestination('');
-    notify(
-      `Withdrawal request for $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })} submitted.`,
-      'success'
-    );
   };
 
   const handleInvestPlan = async (plan: InvestmentPlanConfig) => {
@@ -2339,7 +2413,7 @@ export default function AssetCrestPortal() {
               </div>
             )}
 
-            {/* 5 KPI Cards */}
+            {/* 6 KPI Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-md p-5 flex items-center gap-5">
                 <div className="w-16 h-16 rounded-md bg-[#2b4865] flex items-center justify-center shrink-0">
@@ -2389,7 +2463,7 @@ export default function AssetCrestPortal() {
                 </div>
               </div>
 
-              <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-md p-5 flex items-center gap-5 md:col-span-2">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-md p-5 flex items-center gap-5">
                 <div className="w-16 h-16 rounded-md bg-[#f5b041] flex items-center justify-center shrink-0">
                   <ArrowDownCircle className="h-8 w-8 text-white stroke-[1.75]" />
                 </div>
@@ -2397,6 +2471,18 @@ export default function AssetCrestPortal() {
                   <p className="text-sm text-slate-500 dark:text-slate-400">Total Deposit</p>
                   <p className="text-2xl font-semibold font-sans tabular-nums text-slate-800 dark:text-white mt-0.5">
                     ${activeUser.totalDeposit.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-md p-5 flex items-center gap-5">
+                <div className="w-16 h-16 rounded-md bg-[#e05260] flex items-center justify-center shrink-0">
+                  <ArrowUpCircle className="h-8 w-8 text-white stroke-[1.75]" />
+                </div>
+                <div>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">Total Withdrawal</p>
+                  <p className="text-2xl font-semibold font-sans tabular-nums text-slate-800 dark:text-white mt-0.5">
+                    ${totalWithdrawal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
                 </div>
               </div>
@@ -2565,16 +2651,16 @@ export default function AssetCrestPortal() {
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span
-                                    className={`text-sm font-medium ${
+                                    className={`text-sm font-semibold ${
                                       isSelected
                                         ? 'text-blue-600 dark:text-sky-400'
-                                        : 'text-slate-700 dark:text-slate-200'
+                                        : 'text-slate-800 dark:text-slate-100'
                                     }`}
                                   >
-                                    {wallet.label}
+                                    {formatWalletDisplayName(wallet)}
                                   </span>
                                   <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300">
-                                    {wallet.cryptocurrency} · {wallet.network}
+                                    Network: {wallet.network}
                                   </span>
                                   {isDedicated && (
                                     <span className="px-2 py-0.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 text-[10px] font-semibold">
@@ -2587,7 +2673,13 @@ export default function AssetCrestPortal() {
                                     </span>
                                   )}
                                 </div>
-                                <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1">
+                                <p className="text-[11px] font-sans tabular-nums text-slate-500 dark:text-slate-400 mt-1">
+                                  {wallet.label &&
+                                  wallet.label.trim().toLowerCase() !==
+                                    formatWalletDisplayName(wallet).toLowerCase() &&
+                                  !wallet.label.toLowerCase().includes(wallet.network.toLowerCase())
+                                    ? `${wallet.label} · `
+                                    : ''}
                                   Limits: ${wallet.minDeposit.toLocaleString('en-US')} – $
                                   {wallet.maxDeposit.toLocaleString('en-US')}
                                 </p>
@@ -2679,14 +2771,18 @@ export default function AssetCrestPortal() {
                     <div className="flex items-start justify-between gap-4">
                       <div>
                         <h3 className="text-base font-bold text-slate-800 dark:text-white">
-                          {selectedWallet.label}
+                          {formatWalletDisplayName(selectedWallet)}
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                          {selectedWallet.cryptocurrency} ({selectedWallet.symbol}) ·{' '}
-                          {selectedWallet.network}
+                          Network: <strong className="font-mono">{selectedWallet.network}</strong>
+                          {selectedWallet.label &&
+                          selectedWallet.label.trim().toLowerCase() !==
+                            formatWalletDisplayName(selectedWallet).toLowerCase()
+                            ? ` · ${selectedWallet.label}`
+                            : ''}
                         </p>
                       </div>
-                      <p className="text-2xl font-bold font-mono tabular-nums text-slate-800 dark:text-white">
+                      <p className="text-2xl font-bold font-sans tabular-nums text-slate-800 dark:text-white">
                         ${parsedDepositAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </p>
                     </div>
@@ -2774,11 +2870,12 @@ export default function AssetCrestPortal() {
                       <div className="border-t border-slate-100 dark:border-slate-800 pt-4 flex items-center justify-center gap-2">
                         <button
                           type="button"
-                          onClick={handleCompleteDeposit}
-                          className="bg-[#2b4865] hover:bg-[#223a52] text-white text-sm font-medium px-5 py-2.5 rounded-md inline-flex items-center gap-2 transition cursor-pointer"
+                          onClick={handleRequestDepositConfirm}
+                          disabled={submittingDeposit}
+                          className="bg-[#2b4865] hover:bg-[#223a52] text-white text-sm font-medium px-5 py-2.5 rounded-md inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
                         >
                           <Upload className="h-4 w-4" />
-                          <span>Complete deposit</span>
+                          <span>{submittingDeposit ? 'Submitting...' : 'Complete deposit'}</span>
                         </button>
                         <button
                           type="button"
@@ -2871,22 +2968,11 @@ export default function AssetCrestPortal() {
                     Withdrawal Method
                   </label>
                   <select
-                    value={withdrawMethod}
+                    value={activeWithdrawMethod}
                     onChange={(e) => setWithdrawMethod(e.target.value)}
                     className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-500"
                   >
-                    {(visibleDepositWallets.length > 0
-                      ? visibleDepositWallets.map((w) => ({
-                          id: w.id,
-                          value: w.label,
-                          display: `${w.label} (${w.network})`,
-                        }))
-                      : CRYPTO_ASSETS.filter((a) => a.symbol !== 'USD').map((a) => ({
-                          id: a.symbol,
-                          value: `${a.symbol} (${a.network})`,
-                          display: `${a.name} — ${a.symbol} (${a.network})`,
-                        }))
-                    ).map((opt) => (
+                    {withdrawMethodOptions.map((opt) => (
                       <option key={opt.id} value={opt.value}>
                         {opt.display}
                       </option>
@@ -3092,6 +3178,17 @@ export default function AssetCrestPortal() {
                           <td className="py-3 text-slate-700 dark:text-slate-200">{tx.type}</td>
                           <td className="py-3 text-slate-600 dark:text-slate-300">
                             <div>{tx.method}</div>
+                            {tx.note && (
+                              <p
+                                className={`mt-0.5 text-[11px] max-w-md break-words ${
+                                  tx.status === 'Cancelled' || tx.note.includes('Rejection Reason:')
+                                    ? 'text-rose-600 dark:text-rose-400 font-medium'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {tx.note}
+                              </p>
+                            )}
                             {tx.proofName && (
                               <button
                                 type="button"
@@ -3815,6 +3912,130 @@ export default function AssetCrestPortal() {
           </div>
         </div>
       </footer>
+
+      {pendingDepositConfirm && selectedWallet && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-deposit-title"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+            <div>
+              <h3 id="confirm-deposit-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                Confirm Deposit Submission
+              </h3>
+              <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Are you sure you want to submit this{' '}
+                <strong className="font-sans text-slate-800 dark:text-white">
+                  ${parsedDepositAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </strong>{' '}
+                deposit via <strong>{formatWalletMethodLabel(selectedWallet)}</strong> for verification?
+              </p>
+            </div>
+            <div className="p-3 rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Asset &amp; Network</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                  {formatWalletMethodLabel(selectedWallet)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Amount</span>
+                <span className="font-sans tabular-nums font-bold text-[#2b4865] dark:text-sky-400">
+                  ${parsedDepositAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500 shrink-0">Receipt File</span>
+                <span className="font-mono text-slate-700 dark:text-slate-200 truncate">
+                  {proofFile?.name || 'Attached'}
+                </span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={submittingDeposit}
+                onClick={() => setPendingDepositConfirm(false)}
+                className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submittingDeposit}
+                onClick={() => void handleCompleteDeposit()}
+                className="px-4 py-2 rounded bg-[#2b4865] hover:bg-[#223a52] text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {submittingDeposit ? 'Submitting...' : 'Yes, Complete Deposit'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingWithdrawalConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-withdrawal-title"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md max-w-md w-full p-5 space-y-4 shadow-xl text-xs">
+            <div>
+              <h3 id="confirm-withdrawal-title" className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                Confirm Withdrawal Request
+              </h3>
+              <p className="text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                Are you sure you want to submit a withdrawal of{' '}
+                <strong className="font-sans text-slate-800 dark:text-white">
+                  ${pendingWithdrawalConfirm.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </strong>{' '}
+                via <strong>{pendingWithdrawalConfirm.method}</strong>?
+              </p>
+            </div>
+            <div className="p-3 rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Method &amp; Network</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                  {pendingWithdrawalConfirm.method}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Amount</span>
+                <span className="font-sans tabular-nums font-bold text-[#2b4865] dark:text-sky-400">
+                  ${pendingWithdrawalConfirm.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="space-y-0.5 pt-1">
+                <span className="text-slate-500 block">Destination Address</span>
+                <span className="font-mono text-[11px] text-slate-700 dark:text-slate-200 break-all block">
+                  {pendingWithdrawalConfirm.destination}
+                </span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={submittingWithdrawal}
+                onClick={() => setPendingWithdrawalConfirm(null)}
+                className="px-3.5 py-2 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submittingWithdrawal}
+                onClick={() => void executeConfirmedWithdrawal()}
+                className="px-4 py-2 rounded bg-[#2b4865] hover:bg-[#223a52] text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {submittingWithdrawal ? 'Submitting...' : 'Yes, Submit Withdrawal'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

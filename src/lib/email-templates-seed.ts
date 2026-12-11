@@ -132,6 +132,36 @@ export const PORTAL_AUTOMATION_EVENTS: Array<{
     category: 'Investments',
     description: 'Triggered when automated or manual daily ROI yield payouts settle.',
   },
+  {
+    eventKey: 'transfer.sent',
+    label: 'P2P Transfer Sent Receipt',
+    category: 'Treasury',
+    description: 'Triggered for the sender when an internal P2P fund transfer is executed.',
+  },
+  {
+    eventKey: 'swap.completed',
+    label: 'Crypto Swap Executed',
+    category: 'Treasury',
+    description: 'Triggered when an investor converts funds between USD and crypto wallets.',
+  },
+  {
+    eventKey: 'profile.updated',
+    label: 'Profile & Ownership Updated',
+    category: 'Authentication',
+    description: 'Triggered when an investor updates display name or Individual/Joint ownership settings.',
+  },
+  {
+    eventKey: 'user.status_changed',
+    label: 'Account Status Changed',
+    category: 'Authentication',
+    description: 'Triggered when Administration updates an investor account status (Active or Blocked).',
+  },
+  {
+    eventKey: 'balance.adjusted',
+    label: 'Admin Balance Adjustment',
+    category: 'Treasury',
+    description: 'Triggered when Administration updates an investor account balance, profit, or bonus.',
+  },
 ];
 
 function wrapSection(title: string, badge: string, bodyHtml: string, ctaLabel: string, ctaHref: string): string {
@@ -380,13 +410,16 @@ export const DEFAULT_EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
       'Deposit Submission Cancelled',
       'Treasury Notice',
       `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, deposit reference <strong style="font-family:monospace;">{{txId}}</strong> for <strong>\${{amount}} USD</strong> ({{method}}) was declined/cancelled during settlement review.</p>
+      <div style="margin:0 0 12px 0;padding:12px 14px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;font-size:13px;color:#991b1b;">
+        <strong>Reason:</strong> {{note}}
+      </div>
       <p style="margin:0;font-size:13px;line-height:1.6;color:#64748b;">Please verify your transaction hash and upload a clear receipt or reach out to info@assetcrestonline.com.</p>`,
       'Contact Support Desk',
       '{{dashboardUrl}}'
     ),
     textBody:
-      'Deposit Update: {{txId}} (${{amount}} USD, {{method}}) was declined/cancelled. Contact info@assetcrestonline.com if you need assistance.',
-    variables: ['name', 'email', 'txId', 'amount', 'method', 'dashboardUrl'],
+      'Deposit Update: {{txId}} (${{amount}} USD, {{method}}) was declined/cancelled. Reason: {{note}}. Contact info@assetcrestonline.com if you need assistance.',
+    variables: ['name', 'email', 'txId', 'amount', 'method', 'note', 'dashboardUrl'],
   },
   {
     id: 'tpl-withdrawal-requested',
@@ -445,13 +478,16 @@ export const DEFAULT_EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
       'Withdrawal Declined & Refunded',
       'Refunded',
       `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, withdrawal request <strong style="font-family:monospace;">{{txId}}</strong> for <strong>\${{amount}} USD</strong> could not be finalized and the full amount has been refunded to your AssetCrest USD wallet.</p>
+      <div style="margin:0 0 12px 0;padding:12px 14px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;font-size:13px;color:#991b1b;">
+        <strong>Rejection Reason:</strong> {{reason}}
+      </div>
       <p style="margin:0;font-size:13px;color:#1e293b;"><strong>Updated Balance:</strong> \${{newBalance}} USD</p>`,
       'Open Wallet',
       '{{dashboardUrl}}'
     ),
     textBody:
-      'Withdrawal {{txId}} (${{amount}} USD) was declined and refunded to your wallet. Updated Balance: ${{newBalance}} USD.',
-    variables: ['name', 'email', 'txId', 'amount', 'newBalance', 'dashboardUrl'],
+      'Withdrawal {{txId}} (${{amount}} USD) was declined and refunded to your wallet. Reason: {{reason}}. Updated Balance: ${{newBalance}} USD.',
+    variables: ['name', 'email', 'txId', 'amount', 'reason', 'newBalance', 'dashboardUrl'],
   },
   {
     id: 'tpl-kyc-submitted',
@@ -650,5 +686,123 @@ export const DEFAULT_EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     textBody:
       'Daily ROI Credited: +${{amount}} USD across {{planCount}} plan(s) at {{timestamp}}. Dashboard: {{dashboardUrl}}',
     variables: ['name', 'email', 'amount', 'planCount', 'timestamp', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-transfer-sent',
+    eventKey: 'transfer.sent',
+    name: 'P2P Transfer Sent Confirmation',
+    category: 'Treasury',
+    enabled: true,
+    subject: 'Transfer Sent: ${{amount}} USD to {{toName}} ({{transferId}})',
+    preheader: 'Your internal AssetCrest P2P transfer has settled.',
+    htmlBody: wrapSection(
+      'P2P Transfer Completed',
+      'Transfer Out',
+      `<p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, your internal transfer to <strong>{{toName}}</strong> (<span style="font-family:monospace;">{{toRefCode}}</span>) has been completed.</p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:14px;font-size:13px;color:#1e293b;">
+        <tr><td style="padding:4px 0;"><strong>Transfer Reference:</strong> <span style="font-family:monospace;">{{transferId}}</span></td></tr>
+        <tr><td style="padding:4px 0;"><strong>Amount Sent:</strong> \${{amount}} USD</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Note:</strong> {{note}}</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Remaining Balance:</strong> \${{newBalance}} USD</td></tr>
+      </table>`,
+      'View Transactions',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'Transfer Sent ({{transferId}}): ${{amount}} USD to {{toName}} ({{toRefCode}}). Remaining Balance: ${{newBalance}} USD.',
+    variables: ['name', 'email', 'toName', 'toRefCode', 'transferId', 'amount', 'note', 'newBalance', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-swap-completed',
+    eventKey: 'swap.completed',
+    name: 'Crypto Swap Executed Receipt',
+    category: 'Treasury',
+    enabled: true,
+    subject: 'Crypto Swap Completed: {{fromAmount}} {{fromSymbol}} to {{toAmount}} {{toSymbol}}',
+    preheader: 'Instant portfolio swap settled ({{txId}}).',
+    htmlBody: wrapSection(
+      'Crypto Swap Settled',
+      'Instant Swap',
+      `<p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, your currency swap has been executed cleanly at live market rates.</p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:14px;font-size:13px;color:#1e293b;">
+        <tr><td style="padding:4px 0;"><strong>Reference:</strong> <span style="font-family:monospace;">{{txId}}</span></td></tr>
+        <tr><td style="padding:4px 0;"><strong>Converted:</strong> {{fromAmount}} {{fromSymbol}}</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Received:</strong> {{toAmount}} {{toSymbol}}</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Timestamp:</strong> {{timestamp}}</td></tr>
+      </table>`,
+      'Open Wallet Balances',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'Crypto Swap Completed ({{txId}}): {{fromAmount}} {{fromSymbol}} -> {{toAmount}} {{toSymbol}} at {{timestamp}}.',
+    variables: ['name', 'email', 'txId', 'fromSymbol', 'toSymbol', 'fromAmount', 'toAmount', 'timestamp', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-profile-updated',
+    eventKey: 'profile.updated',
+    name: 'Profile & Ownership Updated Alert',
+    category: 'Authentication',
+    enabled: true,
+    subject: 'Security Alert: Your AssetCrest profile settings were updated',
+    preheader: 'Account ownership or display settings were modified.',
+    htmlBody: wrapSection(
+      'Profile Settings Updated',
+      'Account Security',
+      `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, your AssetCrest profile settings were updated at <span style="font-family:monospace;">{{timestamp}}</span>.</p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:14px;font-size:13px;color:#1e293b;">
+        <tr><td style="padding:4px 0;"><strong>Account Ownership:</strong> {{accountType}}</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Email:</strong> {{email}}</td></tr>
+      </table>`,
+      'Review Profile',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'Hello {{name}}, your AssetCrest profile ({{accountType}}) was updated at {{timestamp}}. Dashboard: {{dashboardUrl}}',
+    variables: ['name', 'email', 'accountType', 'timestamp', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-user-status-changed',
+    eventKey: 'user.status_changed',
+    name: 'Account Status Changed Notice',
+    category: 'Authentication',
+    enabled: true,
+    subject: 'AssetCrest Account Status Updated: {{newStatus}}',
+    preheader: 'Administration updated your account operational status.',
+    htmlBody: wrapSection(
+      'Account Status Update',
+      'Account Notice',
+      `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, your AssetCrest account status has been updated to <strong>{{newStatus}}</strong>.</p>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#64748b;">If you have questions regarding this change, please contact info@assetcrestonline.com.</p>`,
+      'Open Portal',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'Hello {{name}}, your AssetCrest account status is now {{newStatus}}. Contact info@assetcrestonline.com for assistance.',
+    variables: ['name', 'email', 'newStatus', 'timestamp', 'dashboardUrl'],
+  },
+  {
+    id: 'tpl-balance-adjusted',
+    eventKey: 'balance.adjusted',
+    name: 'Admin Balance Adjustment Notice',
+    category: 'Treasury',
+    enabled: true,
+    subject: 'Account Balance Updated — ${{newBalance}} USD',
+    preheader: 'Administration recorded a balance or bonus adjustment on your ledger.',
+    htmlBody: wrapSection(
+      'Account Balance Adjustment',
+      'Treasury Audit',
+      `<p style="margin:0 0 14px 0;font-size:14px;line-height:1.6;color:#334155;">Hello {{name}}, Administration updated your AssetCrest account ledger.</p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:14px;font-size:13px;color:#1e293b;">
+        <tr><td style="padding:4px 0;"><strong>Account Balance:</strong> \${{newBalance}} USD</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Total Profit:</strong> \${{totalProfit}} USD</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Bonus:</strong> \${{bonus}} USD</td></tr>
+        <tr><td style="padding:4px 0;"><strong>Audit Note:</strong> {{note}}</td></tr>
+      </table>`,
+      'View Dashboard',
+      '{{dashboardUrl}}'
+    ),
+    textBody:
+      'Balance Adjustment: Account Balance ${{newBalance}} USD, Total Profit ${{totalProfit}} USD, Bonus ${{bonus}} USD. Note: {{note}}.',
+    variables: ['name', 'email', 'newBalance', 'totalProfit', 'bonus', 'note', 'timestamp', 'dashboardUrl'],
   },
 ];

@@ -5,7 +5,8 @@ import { db, isDatabaseConfigured } from '../db/index.ts';
 import { sessions, users } from '../db/schema.ts';
 
 export const SESSION_COOKIE_NAME = 'ac_session';
-const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SESSION_RENEW_THRESHOLD_MS = 20 * 24 * 60 * 60 * 1000; // renew sliding expiration when <20 days left
 
 export interface AuthenticatedSessionUser {
   id: string;
@@ -84,6 +85,7 @@ export async function lookupSessionUserId(rawToken: string): Promise<string | nu
   if (!rawToken) return null;
   const tokenHash = hashToken(rawToken);
   const now = new Date();
+  const nextExpiry = new Date(now.getTime() + SESSION_TTL_MS);
 
   if (isDatabaseConfigured) {
     const rows = await db
@@ -94,13 +96,25 @@ export async function lookupSessionUserId(rawToken: string): Promise<string | nu
       .from(sessions)
       .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
       .limit(1);
-    return rows[0]?.userId ?? null;
+    const row = rows[0];
+    if (!row) return null;
+    if (row.expiresAt.getTime() - now.getTime() < SESSION_RENEW_THRESHOLD_MS) {
+      void db
+        .update(sessions)
+        .set({ expiresAt: nextExpiry })
+        .where(eq(sessions.tokenHash, tokenHash))
+        .catch(() => {});
+    }
+    return row.userId;
   }
 
   const mem = memorySessions.get(tokenHash);
   if (!mem || mem.expiresAt <= now.getTime()) {
     memorySessions.delete(tokenHash);
     return null;
+  }
+  if (mem.expiresAt - now.getTime() < SESSION_RENEW_THRESHOLD_MS) {
+    mem.expiresAt = nextExpiry.getTime();
   }
   return mem.userId;
 }
@@ -181,9 +195,17 @@ export function extractAuthToken(req: Request): {
 function isHttpsRequest(req: Request): boolean {
   if (req.secure) return true;
   const proto = req.headers['x-forwarded-proto'];
-  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') return true;
-  const host = String(req.headers.host || '');
-  return host.includes('run.app');
+  if (
+    typeof proto === 'string' &&
+    proto.split(',')[0].trim().toLowerCase() === 'https'
+  ) {
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  if (host.includes('run.app') || host.includes('onrender.com')) return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  return false;
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string): void {
@@ -194,8 +216,8 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
     'Path=/',
     `Max-Age=${maxAge}`,
     'HttpOnly',
-    'SameSite=Lax',
-    ...(https ? ['Secure'] : []),
+    https ? 'SameSite=None' : 'SameSite=Lax',
+    ...(https ? ['Secure', 'Partitioned'] : []),
   ];
   res.setHeader('Set-Cookie', attrs.join('; '));
 }

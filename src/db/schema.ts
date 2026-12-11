@@ -251,3 +251,20 @@ export const automationDeliveryLogs = pgTable('automation_delivery_logs', {
   createdAt: text('created_at').notNull(),
 });
 
+export const platformSettings = pgTable('platform_settings', {
+  id: text('id').primaryKey(),
+  platformName: text('platform_name').notNull().default('AssetCrest'),
+  welcomeQuote: text('welcome_quote')
+    .notNull()
+    .default('Discipline is the bridge between goals and accomplishment.'),
+  referralBonusPct: numeric('referral_bonus_pct', { precision: 10, scale: 2, mode: 'number' })
+    .notNull()
+    .default(5),
+  autoRoiGlobalEnabled: boolean('auto_roi_global_enabled').notNull().default(true),
+  allowNewRegistrations: boolean('allow_new_registrations').notNull().default(true),
+  transferEnabled: boolean('transfer_enabled').notNull().default(true),
+  maintenanceNotice: text('maintenance_notice').notNull().default(''),
+  updatedAtText: text('updated_at_text').notNull().default(''),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+

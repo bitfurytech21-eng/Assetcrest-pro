@@ -190,16 +190,32 @@ function resolveResendApiKey(settings: EmailDeliverySettingsRecord): string {
   return '';
 }
 
+const SIMPLE_EMAIL_RE = /^[^\s@<>,"']+@[^\s@<>,"']+\.[^\s@<>,"']+$/;
+
+function cleanAddressToken(raw: string): string {
+  return (raw || '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .replace(/^["']+/, '')
+    .replace(/["']+$/, '')
+    .replace(/^mailto:/i, '')
+    .trim();
+}
+
 function parseFormattedSender(raw: string): { name?: string; email: string } {
-  const trimmed = raw.trim();
-  const match = trimmed.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
+  const firstSegment = cleanAddressToken(raw).split(/[;,]/)[0]?.trim() || '';
+  if (!firstSegment) return { email: '' };
+  const match = firstSegment.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
   if (match) {
+    const cleanName = match[1]?.replace(/["<>]/g, '').trim() || undefined;
+    const cleanEmail = cleanAddressToken(match[2] || '');
     return {
-      name: match[1]?.trim() || undefined,
-      email: match[2].trim(),
+      name: cleanName,
+      email: SIMPLE_EMAIL_RE.test(cleanEmail) ? cleanEmail : '',
     };
   }
-  return { email: trimmed };
+  const cleanEmail = cleanAddressToken(firstSegment);
+  return { email: SIMPLE_EMAIL_RE.test(cleanEmail) ? cleanEmail : '' };
 }
 
 function resolveSenderIdentity(settings: EmailDeliverySettingsRecord): {
@@ -214,19 +230,23 @@ function resolveSenderIdentity(settings: EmailDeliverySettingsRecord): {
     process.env.FROM_EMAIL ||
     ''
   ).trim();
-  const rawFrom = envFromRaw || (settings.fromEmail || '').trim();
-  const parsedFrom = parseFormattedSender(rawFrom);
-  const envFromName = (process.env.RESEND_FROM_NAME || process.env.FROM_NAME || '').trim();
-  const fromName = envFromName || parsedFrom.name || settings.fromName?.trim() || 'AssetCrest';
+  const parsedFrom = parseFormattedSender(envFromRaw || settings.fromEmail || '');
+  const envFromName = cleanAddressToken(
+    process.env.RESEND_FROM_NAME || process.env.FROM_NAME || ''
+  ).replace(/[<>]/g, '');
+  const savedFromName = cleanAddressToken(settings.fromName || '').replace(/[<>]/g, '');
+  const fromName = envFromName || parsedFrom.name || savedFromName || 'AssetCrest';
   const fromEmail = parsedFrom.email;
 
   const envReplyRaw = (process.env.RESEND_REPLY_TO || process.env.REPLY_TO || '').trim();
-  const parsedReply = parseFormattedSender(envReplyRaw || settings.replyTo?.trim() || fromEmail);
+  const parsedEnvReply = parseFormattedSender(envReplyRaw);
+  const parsedSavedReply = parseFormattedSender(settings.replyTo || '');
+  const replyTo = parsedEnvReply.email || parsedSavedReply.email || fromEmail;
 
   return {
     fromName,
     fromEmail,
-    replyTo: parsedReply.email || fromEmail,
+    replyTo,
   };
 }
 
@@ -241,8 +261,29 @@ async function deliverViaResend(
   if (!apiKey) return { ok: false, error: 'RESEND_API_KEY is not configured' };
 
   const sender = resolveSenderIdentity(settings);
-  if (!sender.fromEmail || !sender.fromEmail.includes('@')) {
+  if (!sender.fromEmail || !SIMPLE_EMAIL_RE.test(sender.fromEmail)) {
     return { ok: false, error: 'A verified From Email sender address is required for Resend' };
+  }
+
+  const cleanTo = parseFormattedSender(toEmail).email || cleanAddressToken(toEmail);
+  if (!cleanTo || !SIMPLE_EMAIL_RE.test(cleanTo)) {
+    return { ok: false, error: 'Recipient email address is invalid' };
+  }
+
+  const fromHeader = sender.fromName
+    ? `${sender.fromName} <${sender.fromEmail}>`
+    : sender.fromEmail;
+
+  const payload: Record<string, unknown> = {
+    from: fromHeader,
+    to: [cleanTo],
+    subject,
+    html,
+    text,
+  };
+
+  if (sender.replyTo && SIMPLE_EMAIL_RE.test(sender.replyTo)) {
+    payload.reply_to = sender.replyTo;
   }
 
   try {
@@ -253,14 +294,7 @@ async function deliverViaResend(
         'Content-Type': 'application/json',
         'Idempotency-Key': crypto.randomUUID(),
       },
-      body: JSON.stringify({
-        from: `${sender.fromName} <${sender.fromEmail}>`,
-        to: [toEmail],
-        subject,
-        html,
-        text,
-        reply_to: sender.replyTo || sender.fromEmail,
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
     });
     const responseText = await response.text().catch(() => '');

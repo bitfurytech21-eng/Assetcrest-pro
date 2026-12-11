@@ -525,7 +525,7 @@ export function AdminAutomationPanel({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 pb-20 sm:pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-800 dark:text-slate-100">
@@ -1407,7 +1407,7 @@ export function AdminAutomationPanel({
             )}
           </div>
 
-          <div className="flex justify-end pt-2">
+          <div className="flex justify-start sm:justify-end pt-2">
             <button
               type="submit"
               disabled={savingMail}

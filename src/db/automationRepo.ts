@@ -104,17 +104,35 @@ function nextAutoId(prefix: string): string {
   return `${prefix}-${Date.now()}-${rand}`;
 }
 
+const SIMPLE_EMAIL_RE = /^[^\s@<>,"']+@[^\s@<>,"']+\.[^\s@<>,"']+$/;
+
+function cleanRawAddressInput(raw: string): string {
+  return (raw || '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .replace(/^["']+/, '')
+    .replace(/["']+$/, '')
+    .replace(/^mailto:/i, '')
+    .trim();
+}
+
 function parseSenderEnvValue(raw: string): { name?: string; email?: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) return {};
-  const match = trimmed.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
+  const firstSegment = cleanRawAddressInput(raw).split(/[;,]/)[0]?.trim() || '';
+  if (!firstSegment) return {};
+  const match = firstSegment.match(/^(?:"?([^"<]+?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
   if (match) {
+    const cleanName = match[1]?.replace(/["<>]/g, '').trim() || undefined;
+    const cleanEmail = cleanRawAddressInput(match[2] || '');
     return {
-      name: match[1]?.trim() || undefined,
-      email: match[2]?.trim() || undefined,
+      name: cleanName,
+      email: SIMPLE_EMAIL_RE.test(cleanEmail) ? cleanEmail : undefined,
     };
   }
-  return { email: trimmed };
+  const cleanEmail = cleanRawAddressInput(firstSegment);
+  if (SIMPLE_EMAIL_RE.test(cleanEmail)) {
+    return { email: cleanEmail };
+  }
+  return {};
 }
 
 export function isResendInboundReceiverUrl(rawUrl: string): boolean {
@@ -141,15 +159,15 @@ function readRenderMailEnv() {
     ''
   ).trim();
   const parsedFrom = parseSenderEnvValue(rawFrom);
-  const fromName = (
+  const fromName = cleanRawAddressInput(
     process.env.RESEND_FROM_NAME ||
-    process.env.FROM_NAME ||
-    parsedFrom.name ||
-    ''
-  ).trim();
+      process.env.FROM_NAME ||
+      parsedFrom.name ||
+      ''
+  ).replace(/[<>]/g, '');
   const fromEmail = (parsedFrom.email || '').trim();
   const replyRaw = (process.env.RESEND_REPLY_TO || process.env.REPLY_TO || '').trim();
-  const replyTo = (parseSenderEnvValue(replyRaw).email || replyRaw || '').trim();
+  const replyTo = (parseSenderEnvValue(replyRaw).email || '').trim();
   const smtpHost = (process.env.SMTP_HOST || '').trim();
   const smtpPortRaw = (process.env.SMTP_PORT || '').trim();
   const smtpPort = smtpPortRaw ? Number(smtpPortRaw) || 587 : 0;
@@ -631,8 +649,10 @@ function mergeSettingsWithRenderEnv(
 ): EmailDeliverySettingsRecord {
   const env = readRenderMailEnv();
   const defaults = envDefaultSettings();
-  const dbFrom = (saved.fromEmail || '').trim();
-  const dbReply = (saved.replyTo || '').trim();
+  const parsedDbFrom = parseSenderEnvValue(saved.fromEmail || '');
+  const parsedDbReply = parseSenderEnvValue(saved.replyTo || '');
+  const dbFrom = parsedDbFrom.email || '';
+  const dbReply = parsedDbReply.email || '';
   const effectiveFromEmail = env.fromEmail || dbFrom || defaults.fromEmail;
   const savedWebhookUrl = (saved.emailWebhookUrl || '').trim();
   const rawWebhookUrl = env.emailWebhookUrl || (isResendInboundReceiverUrl(savedWebhookUrl) ? '' : savedWebhookUrl);
@@ -646,13 +666,17 @@ function mergeSettingsWithRenderEnv(
   return {
     id: 'default',
     mode: effectiveMode,
-    fromName: env.fromName || (saved.fromName || '').trim() || defaults.fromName,
+    fromName:
+      env.fromName ||
+      cleanRawAddressInput(saved.fromName || '').replace(/[<>]/g, '') ||
+      parsedDbFrom.name ||
+      defaults.fromName,
     fromEmail: effectiveFromEmail,
     replyTo:
       env.replyTo ||
       (env.fromEmail && (!dbReply || dbReply === 'info@assetcrestonline.com') ? env.fromEmail : '') ||
       dbReply ||
-      defaults.replyTo,
+      effectiveFromEmail,
     smtpHost: env.smtpHost || (saved.smtpHost || '').trim(),
     smtpPort: env.smtpPort || Number(saved.smtpPort || 587),
     smtpSecure: env.hasSmtpSecure ? env.smtpSecure : Boolean(saved.smtpSecure),
